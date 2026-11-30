@@ -1,3 +1,8 @@
 {
-  "open": false
+  "open": true,
+  "since": "2026-11-27",
+  "until": "2026-12-31",
+  "bull": true,
+  "exclude": "",
+  "origin": "rebalance"
 }

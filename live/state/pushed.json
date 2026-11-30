@@ -1,5 +1,8 @@
 {
-  "rebalance": {},
+  "rebalance": {
+    "date": "2026-11-27",
+    "action": "继续空仓"
+  },
   "week": {},
   "stop": {},
   "refill": {}
