@@ -116,22 +116,30 @@ def back_adjust(df: pd.DataFrame) -> tuple[pd.DataFrame, float]:
     把该日及之后的价格除以累计比例（等价于以最早的价格为基准做后复权），
     同时把成交量乘回去，保证 amount = 价 × 量 不变。
 
-    比例取「最接近的常见拆股比例」而不是实际日环比：实际环比里含了当天的涨跌
-    （SNDK 是 0.1049，含 +4.9%），直接用会把当天收益抹平。
+    比例的估法很关键：**用「前收 ÷ 当日开盘」估，不要用收盘**。
+    收盘环比含了整天的涨跌，拆股当天又常常波动很大，会把比例估偏——
+    SNDK 8 拆 1 且当天 −16%，收盘环比是 0.1049，反而更接近 1/10，会被误判成十拆一
+    （后复权价会算成 853 而不是行情软件的 682）。开盘价只含隔夜跳空，稳定得多：
+    755.16 / 89.98 = 8.39 → 落回 8。
 
     返回 (复权后的 df, 累计复权因子)。无拆股时因子为 1。
     """
     c = df.close.to_numpy(float)
+    o = df.open.to_numpy(float) if "open" in df.columns else c
     if len(c) < 2:
         return df, 1.0
-    ratio = c[1:] / c[:-1]
     factor = np.ones(len(c))
-    for i, r in enumerate(ratio, start=1):
+    for i in range(1, len(c)):
+        r = c[i] / c[i - 1]
         if 0.3 < r < 3.0:                      # 单日 ±200% 以内视为正常波动
             continue
-        near = SIMPLE_RATIOS[np.argmin(np.abs(np.log(SIMPLE_RATIOS) - np.log(r)))]
-        if abs(r / near - 1) < 0.25:           # 落在常见比例 25% 以内才认
-            factor[i] = near
+        basis = o[i] if np.isfinite(o[i]) and o[i] > 0 else c[i]
+        est = c[i - 1] / basis                 # ≈ 价格倍数（只含跳空，不含全天涨跌）
+        near = SIMPLE_RATIOS[np.argmin(np.abs(np.log(SIMPLE_RATIOS) - np.log(est)))]
+        if abs(est / near - 1) < 0.25:         # 落在常见比例 25% 以内才认
+            # near 是「1 股拆成几股」的倍数（8），累乘因子要取倒数（1/8），
+            # 因为复权是「价格 ÷ 累计因子」= 价格 × 8
+            factor[i] = 1.0 / near
     if np.all(factor == 1.0):
         return df, 1.0
     cum = np.cumprod(factor)
