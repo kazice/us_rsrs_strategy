@@ -45,6 +45,14 @@ notify = _load_local("live_notify", _HERE / "notify.py")
 WORKER = "paper-trade-trigger"
 WORKFLOW = "paper_trade.yml"
 CHECK_CRON = "15 12 * * *"          # 每日自检（UTC），Worker 里按此值路由到 cron_check.yml
+
+# 唤醒器：Cloudflare 只支持周期性 cron（无「年」字段，写具体日期等于每年一次），
+# 且免费版全局只有 5 个 cron 名额。因此 cron 只负责「叫醒」，
+# 精确的 signal/data 时刻改由 KV 里的 next_trigger 承载，Worker 用 scheduledTime 比对。
+# 星期必须写 mon-fri —— Cloudflare 的 1=周日，写 1-5 会变成「周日到周四」。
+WAKE_CRON = "*/5 15-23 * * mon-fri"
+FIXED_CRONS = [CHECK_CRON, WAKE_CRON]
+KV_KEY = "next_trigger"
 DATA_DELAY_MIN = 30                 # 收盘后多少分钟跑数据更新（沿用原 21:30Z = 收盘 +30）
 MIGRATED_AT = dt.datetime(2026, 11, 18, 5, 0, tzinfo=dt.timezone.utc)  # 新机制上线，此前不查
 UTC = dt.timezone.utc
@@ -104,9 +112,50 @@ def past_triggers(start: dt.datetime, end: dt.datetime) -> list[tuple[str, dt.da
 
 
 def desired_crons(now: dt.datetime) -> list[str]:
-    nxt = next_triggers(now)
-    crons = [CHECK_CRON] + [cron_at(t) for t in nxt.values()]
-    return list(dict.fromkeys(crons))
+    """cron 只做唤醒，固定两条；精确时刻走 KV。"""
+    return list(FIXED_CRONS)
+
+
+def _kv_put(payload: dict) -> None:
+    """把下一次 signal/data 的精确 UTC 时刻写进 Worker 的 KV。"""
+    ns = _env("CF_KV_NAMESPACE")
+    if not ns:
+        raise RuntimeError("缺少环境变量 CF_KV_NAMESPACE（KV 命名空间 ID）")
+    url = (f"{CF}/accounts/{_env('CF_ACCOUNT_ID')}/storage/kv/namespaces/{ns}"
+           f"/values/{KV_KEY}")
+    req = urllib.request.Request(
+        url, method="PUT", data=json.dumps(payload, ensure_ascii=False).encode(),
+        headers={"Authorization": f"Bearer {_env('CF_API_TOKEN')}",
+                 "Content-Type": "text/plain", "User-Agent": "paper-trade-cron-sync"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"KV 写入失败 -> {exc.code} {exc.read()[:300]!r}") from exc
+    if not data.get("success"):
+        raise RuntimeError(f"KV 写入失败：{data.get('errors')}")
+
+
+def _kv_get() -> dict | None:
+    """读回 KV 里的 next_trigger，用于自检。"""
+    ns = _env("CF_KV_NAMESPACE")
+    if not ns:
+        return None
+    url = (f"{CF}/accounts/{_env('CF_ACCOUNT_ID')}/storage/kv/namespaces/{ns}"
+           f"/values/{KV_KEY}")
+    req = urllib.request.Request(url, headers={
+        "Authorization": f"Bearer {_env('CF_API_TOKEN')}", "User-Agent": "paper-trade-cron-sync"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return None
 
 
 # --------------------------------------------------------------------------- #
@@ -187,9 +236,17 @@ def apply_crons(want: list[str]) -> bool:
 # 命令
 # --------------------------------------------------------------------------- #
 def cmd_sync(now: dt.datetime) -> int:
-    want = desired_crons(now)
-    changed = apply_crons(want)
-    print(("已更新" if changed else "无需更新") + f" Cloudflare Cron：{want}")
+    changed = apply_crons(FIXED_CRONS)
+    print(("已校正" if changed else "无需更新") + f" 唤醒 cron：{FIXED_CRONS}")
+
+    nxt = next_triggers(now)
+    payload = {
+        "signal": nxt["signal"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "data": nxt["data"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "updated_at": now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    _kv_put(payload)
+    print(f"已写入 next_trigger：{payload}")
     return 0
 
 
@@ -210,13 +267,31 @@ def cmd_check(now: dt.datetime) -> int:
     problems: list[str] = []
 
     try:
-        if apply_crons(desired_crons(now)):
-            problems.append("Cloudflare 上的 Cron 与预期不一致，已自动重设（说明闭环曾断链）")
+        if apply_crons(FIXED_CRONS):
+            problems.append("Cloudflare 上的唤醒 cron 与预期不一致，已自动重设（说明被外部改动过）")
     except Exception as exc:                                    # noqa: BLE001
         print("::group::Cloudflare 认证诊断")
         print(_diag())
         print("::endgroup::")
         problems.append(f"无法核对/重设 Cloudflare Cron：{exc}")
+
+    # KV 里的 next_trigger 必须存在且未过期，否则 Worker 会一直 skip
+    try:
+        kv = _kv_get()
+        if not kv:
+            problems.append(f"KV 里 {KV_KEY} 为空，Worker 将无法触发任何信号")
+        else:
+            for kind in ("signal", "data"):
+                raw = kv.get(kind)
+                if not raw:
+                    problems.append(f"KV {KV_KEY}.{kind} 缺失")
+                    continue
+                t = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                age_h = (now - t).total_seconds() / 3600
+                if age_h > 26:
+                    problems.append(f"KV {KV_KEY}.{kind} 已过期 {age_h:.0f} 小时：{raw}")
+    except Exception as exc:                                    # noqa: BLE001
+        problems.append(f"读取 KV {KV_KEY} 失败：{exc}")
 
     start = max(now - dt.timedelta(hours=26), MIGRATED_AT)
     end = now - dt.timedelta(minutes=15)
