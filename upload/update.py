@@ -8,8 +8,10 @@
 
 口径
 ----
-- **价格**：新浪返回拆股调整价（split-adjusted）。要接上 latest_data 的后复权尺度，
-  每票算一次 `k = bars.close[末日] / sina.close[末日]`，新增行 `close = sina × k`。
+- **价格**：新浪返回的是**未复权原始价**（不是拆股调整价，旧注释写错了）。
+  每票算 `k = bars.close[末日] / sina.close[末日]` 接上 latest_data 后复权尺度，
+  新增行 `close = sina × k`。拆股会在原始序列里留下整倍数断层，由 `back_adjust()`
+  检测并按「最接近的常见拆股比例」把断层之后的价格复权回去，使序列连续。
 - **市值**：`mcap = 实时股本 × 新浪当日收盘`。已验证与 latest_data 同日误差 ≤0.23%。
 - **成交额**：新浪 `a` 字段（真实值）。
 - **permno**：老票沿用 latest_data；新票从 1_000_001 起分配，写 permno_map.csv。
@@ -97,6 +99,48 @@ def fetch_daily(symbol: str, retries: int = 3) -> pd.DataFrame | None:
                 return None
             time.sleep(1.0 * (i + 1))
     return None
+
+
+SIMPLE_RATIOS = np.array([1/20, 1/15, 1/12, 1/10, 1/8, 1/6, 1/5, 1/4, 1/3, 1/2,
+                          2, 3, 4, 5, 6, 8, 10, 12, 15, 20])
+
+
+def back_adjust(df: pd.DataFrame) -> tuple[pd.DataFrame, float]:
+    """检测拆股/并股并把断层之后的行情复权，使序列连续（后复权口径）。
+
+    新浪返回的是**未复权原始价**（注释里曾写「拆股调整价」，实测不成立）：
+    SNDK 2026-11-20 十拆一，前收 755.16、当日 79.24，序列直接断成两截，
+    均线/斜率/ADX/RSRS 全都被这一刀带偏，之后 60~200 个交易日都过不了趋势闸。
+
+    做法：找到日环比落在 [(1/20),(20)] 之外、且接近某个常见拆股比例的断点，
+    把该日及之后的价格除以累计比例（等价于以最早的价格为基准做后复权），
+    同时把成交量乘回去，保证 amount = 价 × 量 不变。
+
+    比例取「最接近的常见拆股比例」而不是实际日环比：实际环比里含了当天的涨跌
+    （SNDK 是 0.1049，含 +4.9%），直接用会把当天收益抹平。
+
+    返回 (复权后的 df, 累计复权因子)。无拆股时因子为 1。
+    """
+    c = df.close.to_numpy(float)
+    if len(c) < 2:
+        return df, 1.0
+    ratio = c[1:] / c[:-1]
+    factor = np.ones(len(c))
+    for i, r in enumerate(ratio, start=1):
+        if 0.3 < r < 3.0:                      # 单日 ±200% 以内视为正常波动
+            continue
+        near = SIMPLE_RATIOS[np.argmin(np.abs(np.log(SIMPLE_RATIOS) - np.log(r)))]
+        if abs(r / near - 1) < 0.25:           # 落在常见比例 25% 以内才认
+            factor[i] = near
+    if np.all(factor == 1.0):
+        return df, 1.0
+    cum = np.cumprod(factor)
+    out = df.copy()
+    for col in ("open", "high", "low", "close"):
+        out[col] = out[col] / cum
+    if "vol" in out.columns:
+        out["vol"] = out["vol"] * cum
+    return out, float(cum[-1])
 
 
 def fetch_shares(symbols: list[str], chunk: int = 40) -> dict[str, float]:
@@ -267,14 +311,14 @@ def main() -> int:
         print(kdf.head(10).to_string(index=False))
         return 0
 
-    kdf.to_csv(kmap_file, index=False)
-    print(f"已写 {kmap_file}")
+    # adjust_k.csv 要等拆股修正完再写（见下），这里先不落盘
 
     # 2) 拉新浪全段（2024-06 起），与 latest_data 拼接
     print("\n拉取全段日线 ...")
     frames = []
     fails = []
     done = 0
+    cums: dict[str, float] = {}
     with ThreadPoolExecutor(max_workers=a.workers) as ex:
         futs = {ex.submit(fetch_daily, sina_sym(s)): (p, s) for p, s in zip(permnos, syms)}
         for f in as_completed(futs):
@@ -285,6 +329,10 @@ def main() -> int:
                 if df is None or not len(df):
                     fails.append(s)
                     continue
+                df, cum = back_adjust(df)
+                if cum != 1.0:
+                    print(f"  [拆股复权] {s}: 累计因子 {cum:.4f}")
+                cums[s] = cum
                 k = kdf.loc[kdf.permno == p, "k"]
                 if not len(k):
                     continue
@@ -311,6 +359,13 @@ def main() -> int:
         return 1
 
     sina_all = pd.concat(frames, ignore_index=True)
+
+    # 拆股修正后重写换算因子：表里 close = 原始价 / 累计因子 × k，而实时报价是原始价，
+    # 所以喂给实盘的 k 要再除以累计因子（SNDK 十拆一后 k 从 ~1 变成 ~10）。
+    if cums:
+        kdf["k"] = [k / cums.get(s, 1.0) for k, s in zip(kdf.k, kdf.symbol)]
+    kdf.to_csv(kmap_file, index=False)
+    print(f"已写 {kmap_file}")
 
     # 3) 实时股本 -> 市值
     print("拉取实时股本 ...")
