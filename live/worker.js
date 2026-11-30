@@ -21,10 +21,9 @@ addEventListener("fetch", (event) => {
   event.respondWith(handleFetch(event));
 });
 
-// 手动测试入口：不配置 MANUAL_KEY 时一律 403（早先版本引用了未定义的 TEST_KEY，
-// fetch 会直接抛 ReferenceError，等于这个入口一直是坏的）
+// 手动测试入口：TEST_KEY 是 Cloudflare 上配置的 secret，没配就一律 403
 async function handleFetch(event) {
-  const manualKey = typeof MANUAL_KEY !== "undefined" ? String(MANUAL_KEY) : "";
+  const manualKey = typeof TEST_KEY !== "undefined" ? String(TEST_KEY) : "";
   const url = new URL(event.request.url);
   if (!manualKey || url.searchParams.get("key") !== manualKey) {
     return new Response("forbidden", { status: 403 });
