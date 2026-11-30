@@ -1,9 +1,13 @@
-"""一键更新：成分股 → 个股行情 → ETF 行情。
+"""一键更新：成分股 → 个股行情 → ETF 行情 → 成分股（补到最新）。
 
-顺序不能乱：
-1. `update_members.py`  抓 GitHub 的 S&P 500 名单，分配 permno，写入当日成员
-2. `update.py`         按 permno_map 拉个股日线 + 股本，算全部指标
-3. `update_etf.py`     拉 12 个 ETF/SPY 的日线与 RSRS
+顺序不能乱，其中成分股要跑两次：
+1. `update_members.py`  第一遍：抓 GitHub 名单、分配 permno、写 permno_map.csv
+                        （`update.py` 依赖这个映射表，所以必须先跑）
+2. `update.py`          按 permno_map 拉个股日线 + 股本，算全部指标
+3. `update_etf.py`      拉 12 个 ETF/SPY 的日线与 RSRS
+4. `update_members.py`  第二遍：此时 bars_daily 已更新到最新交易日，
+                        成分股才能补到同一天
+                        （只跑一遍会落后一天：第一遍时 bars 还是旧日期）
 
 用法：
     python upload/update_all.py
@@ -17,9 +21,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 STEPS = [
-    ("成分股", "update_members.py", []),
+    ("成分股(建映射)", "update_members.py", []),
     ("个股行情", "update.py", ["--limit"]),
     ("ETF 行情", "update_etf.py", []),
+    ("成分股(补最新)", "update_members.py", []),
 ]
 
 
