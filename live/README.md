@@ -5,12 +5,25 @@
 ## 触发时序
 
 ```
-Cloudflare Worker（一次性日期 cron）
-  ├─ 收盘 −30min  → paper_trade.yml → signal job
-  └─ 收盘 +30min  → paper_trade.yml → data job → upload/update_all.py
-                        ↓ 跑完
-                   next-trigger → cron_sync.py sync → 写回 Cloudflare 的下一次 cron
+Cloudflare Worker（cron 只负责叫醒）
+  ├─ 每日 12:15Z  → cron_check.yml → 自检 + 自动重设 cron/KV
+  └─ 每 5 分钟（15~23Z，每天）→ 读 KV 的 next_trigger
+        ├─ 命中 signal 时刻 → paper_trade.yml → signal job
+        └─ 命中 data 时刻   → paper_trade.yml → data job → upload/update_all.py
+                                  ↓ 跑完
+                             next-trigger → cron_sync.py sync → 重写 KV
 ```
+
+- **cron 固定两条**：`15 12 * * *`（自检）和 `*/5 15-23 * * *`（唤醒）。
+  Cloudflare 免费版只有 5 个 cron 名额，且写「具体日期」等于每年一次，所以精确时刻不放进 cron。
+- **不写星期字段**：Cloudflare 的星期是 1=周日，写 `1-5` 会变成「周日到周四」；
+  写 `mon-fri` 又要赌它认不认名字、回读会不会被规范化（规范化了字符串比对就永远不相等，
+  自检天天报「已重设」）。放开到每天，周末的唤醒由 Worker 自己 skip。
+- **Worker 只做唤醒**：把 `scheduledTime` 和 KV 里的时刻比对，±2 分钟内才 dispatch。
+- **dispatch 不能带未声明的 input**：`paper_trade.yml` 只声明了 `date/force/dry_run`，
+  多传一个就是 422，请求直接失败（这正是 11-30 之前业务一直没被叫醒的原因）。
+- **自检能自愈**：cron 不符、KV 为空或过期，都会自动重设/补写并推送一条「已自动修复」；
+  只有修不好的才置红。
 
 工作日还有一条 GitHub 自带 schedule 兜底。两个 job 都先跑闸门，不在窗口内直接
 `exit 0`，**不推送、不回写**。

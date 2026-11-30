@@ -49,8 +49,13 @@ CHECK_CRON = "15 12 * * *"          # 每日自检（UTC），Worker 里按此�
 # 唤醒器：Cloudflare 只支持周期性 cron（无「年」字段，写具体日期等于每年一次），
 # 且免费版全局只有 5 个 cron 名额。因此 cron 只负责「叫醒」，
 # 精确的 signal/data 时刻改由 KV 里的 next_trigger 承载，Worker 用 scheduledTime 比对。
-# 星期必须写 mon-fri —— Cloudflare 的 1=周日，写 1-5 会变成「周日到周四」。
-WAKE_CRON = "*/5 15-23 * * mon-fri"
+#
+# 星期字段一律不写：Cloudflare 的星期是 1=周日，写 1-5 会变成「周日到周四」；
+# 写 mon-fri 又要赌它认不认名字，还不确定回读时会不会被规范化成别的形式
+# （一旦规范化，apply_crons 的字符串比对永远不相等，自检天天报「已重设」）。
+# 干脆放开到每天：15:00~23:55Z 每 5 分钟叫一次，周末的唤醒 Worker 自己会 skip，
+# 代价是两天多几十次空转，换来的是「不会因为写错星期而整体偏移一天」。
+WAKE_CRON = "*/5 15-23 * * *"
 FIXED_CRONS = [CHECK_CRON, WAKE_CRON]
 KV_KEY = "next_trigger"
 DATA_DELAY_MIN = 30                 # 收盘后多少分钟跑数据更新（沿用原 21:30Z = 收盘 +30）
@@ -239,12 +244,7 @@ def cmd_sync(now: dt.datetime) -> int:
     changed = apply_crons(FIXED_CRONS)
     print(("已校正" if changed else "无需更新") + f" 唤醒 cron：{FIXED_CRONS}")
 
-    nxt = next_triggers(now)
-    payload = {
-        "signal": nxt["signal"].strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "data": nxt["data"].strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "updated_at": now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
+    payload = _kv_payload(now)
     _kv_put(payload)
     print(f"已写入 next_trigger：{payload}")
     return 0
@@ -263,12 +263,36 @@ def _dispatch_runs(since: dt.datetime) -> list[dt.datetime]:
     return [dt.datetime.fromisoformat(r["created_at"].replace("Z", "+00:00")) for r in runs]
 
 
+def _kv_problem(kv: dict | None, now: dt.datetime) -> str | None:
+    """KV 里的 next_trigger 有问题就返回原因，没问题返回 None。"""
+    if not kv:
+        return f"KV {KV_KEY} 为空"
+    for kind in ("signal", "data"):
+        raw = kv.get(kind)
+        if not raw:
+            return f"KV {KV_KEY}.{kind} 缺失"
+        t = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if (now - t).total_seconds() / 3600 > 26:
+            return f"KV {KV_KEY}.{kind} 已过期（{raw}）"
+    return None
+
+
+def _kv_payload(now: dt.datetime) -> dict:
+    nxt = next_triggers(now)
+    return {
+        "signal": nxt["signal"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "data": nxt["data"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "updated_at": now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+
 def cmd_check(now: dt.datetime) -> int:
-    problems: list[str] = []
+    problems: list[str] = []      # 真故障：置红并告警
+    healed: list[str] = []        # 已经自己修好的：只提示，不置红
 
     try:
         if apply_crons(FIXED_CRONS):
-            problems.append("Cloudflare 上的唤醒 cron 与预期不一致，已自动重设（说明被外部改动过）")
+            healed.append(f"唤醒 cron 与预期不一致，已重设为 {FIXED_CRONS}")
     except Exception as exc:                                    # noqa: BLE001
         print("::group::Cloudflare 认证诊断")
         print(_diag())
@@ -277,21 +301,13 @@ def cmd_check(now: dt.datetime) -> int:
 
     # KV 里的 next_trigger 必须存在且未过期，否则 Worker 会一直 skip
     try:
-        kv = _kv_get()
-        if not kv:
-            problems.append(f"KV 里 {KV_KEY} 为空，Worker 将无法触发任何信号")
-        else:
-            for kind in ("signal", "data"):
-                raw = kv.get(kind)
-                if not raw:
-                    problems.append(f"KV {KV_KEY}.{kind} 缺失")
-                    continue
-                t = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
-                age_h = (now - t).total_seconds() / 3600
-                if age_h > 26:
-                    problems.append(f"KV {KV_KEY}.{kind} 已过期 {age_h:.0f} 小时：{raw}")
+        why = _kv_problem(_kv_get(), now)
+        if why:
+            payload = _kv_payload(now)
+            _kv_put(payload)
+            healed.append(f"{why}，已补写为 signal={payload['signal']} data={payload['data']}")
     except Exception as exc:                                    # noqa: BLE001
-        problems.append(f"读取 KV {KV_KEY} 失败：{exc}")
+        problems.append(f"读取/补写 KV {KV_KEY} 失败：{exc}")
 
     start = max(now - dt.timedelta(hours=26), MIGRATED_AT)
     end = now - dt.timedelta(minutes=15)
@@ -307,10 +323,17 @@ def cmd_check(now: dt.datetime) -> int:
     except Exception as exc:                                    # noqa: BLE001
         problems.append(f"无法核对过去的触发记录：{exc}")
 
+    for h in healed:
+        print(f"::warning::{h}")
     if not problems:
-        print("自检通过")
+        print("自检通过" + ("（期间自动修好了几处，见上）" if healed else ""))
+        if healed:
+            notify.send("[模拟盘·自检] 定时链路已自动修复",
+                        "\n\n".join(f"- {h}" for h in healed))
         return 0
     body = "\n\n".join(f"- {p}" for p in problems)
+    if healed:
+        body += "\n\n已自动修复：\n" + "\n".join(f"- {h}" for h in healed)
     print("::error::定时触发自检发现问题\n" + body)
     notify.send("[模拟盘·异常] 定时触发自检失败", body)
     return 1
