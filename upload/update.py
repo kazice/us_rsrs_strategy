@@ -105,7 +105,7 @@ SIMPLE_RATIOS = np.array([1/20, 1/15, 1/12, 1/10, 1/8, 1/6, 1/5, 1/4, 1/3, 1/2,
                           2, 3, 4, 5, 6, 8, 10, 12, 15, 20])
 
 
-def back_adjust(df: pd.DataFrame) -> tuple[pd.DataFrame, float]:
+def back_adjust(df: pd.DataFrame, anchor: pd.Timestamp | None = None) -> tuple[pd.DataFrame, float]:
     """检测拆股/并股并把断层之后的行情复权，使序列连续（后复权口径）。
 
     新浪返回的是**未复权原始价**（注释里曾写「拆股调整价」，实测不成立）：
@@ -143,6 +143,13 @@ def back_adjust(df: pd.DataFrame) -> tuple[pd.DataFrame, float]:
     if np.all(factor == 1.0):
         return df, 1.0
     cum = np.cumprod(factor)
+    # 新浪返回的是**上市至今**的全历史，几十年前的拆股也会被检出。
+    # 绝不能把它们累乘进来（否则 AAPL 会被乘 32、V 乘 4），必须以基线日为锚点归一化：
+    # 锚点当天因子=1，只有锚点之后的拆股才真正影响拼接。
+    if anchor is not None:
+        pos = np.where(df.date.to_numpy() <= np.datetime64(anchor))[0]
+        if len(pos):
+            cum = cum / cum[pos[-1]]
     out = df.copy()
     for col in ("open", "high", "low", "close"):
         out[col] = out[col] / cum
@@ -337,7 +344,7 @@ def main() -> int:
                 if df is None or not len(df):
                     fails.append(s)
                     continue
-                df, cum = back_adjust(df)
+                df, cum = back_adjust(df, anchor=last)
                 if cum != 1.0:
                     print(f"  [拆股复权] {s}: 累计因子 {cum:.4f}")
                 cums[s] = cum
