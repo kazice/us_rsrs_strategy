@@ -1,6 +1,6 @@
 {
   "tag": "baseline",
-  "generated": "2026-11-27 01:43:53",
+  "generated": "2026-11-30 21:27:18",
   "data_dir": "latest_data",
   "start": "2022-01-03",
   "end": "2026-11-13",
@@ -15,13 +15,15 @@
     "REFILL_DAY": 15,
     "BEAR_TOPN": 3,
     "BEAR_RATIO": 0.5,
+    "DOWN_RUN_WIN": 20,
+    "DOWN_RUN_MAX": 6,
     "DEFAULT_START": "2021-12-31"
   },
   "summary": {
-    "trades": 53,
-    "stops": 4,
-    "win": 0.6792,
-    "avg_ret": 0.058458,
-    "cash_ratio": 0.1448
+    "trades": 52,
+    "stops": 3,
+    "win": 0.6731,
+    "avg_ret": 0.060974,
+    "cash_ratio": 0.144
   }
 }

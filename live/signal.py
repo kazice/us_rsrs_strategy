@@ -62,6 +62,10 @@ STOP_LOSS = 0.10
 STOP_REPICK_DOM = 15        # 止损后是否给补选机会的截止日（自然月），与回测 REFILL_DAY 一致
 CATCHUP_MAX_DAYS = 10       # 月末调仓漏跑后，最多回看多少天补做
 
+# 买前不能出现过完整的一段连续下跌（与回测 DOWN_RUN_WIN / DOWN_RUN_MAX 一致）
+DOWN_RUN_WIN = 20
+DOWN_RUN_MAX = 6
+
 GATE_NAMES = [
     ("MA20>MA60", lambda r: r.ma20 > r.ma60),
     ("MA20 10日斜率>0", lambda r: r.slope20_10d > 0),
@@ -69,7 +73,25 @@ GATE_NAMES = [
     ("close>MA50", lambda r: r.close > r.ma50),
     ("MA50>MA200", lambda r: r.ma50 > r.ma200),
     ("ADX>10", lambda r: r.adx14 > ADX_MIN),
+    (f"近{DOWN_RUN_WIN}日无{DOWN_RUN_MAX}连跌", lambda r: r.down_streak_20d == 0),
 ]
+
+
+def _with_derived(bars: pd.DataFrame) -> pd.DataFrame:
+    """算 down_streak_20d：过去 DOWN_RUN_WIN 日里是否出现过**完整的** DOWN_RUN_MAX 连跌。
+
+    与回测 `_with_derived` 同一套算法，必须保持一致：不能写成「当前连跌天数的
+    rolling.max()」，那会把起于窗口之外、早已反弹的旧连跌也算进来。
+    """
+    b = bars.sort_values(["permno", "date"]).copy()
+    down = (b.close < b.groupby("permno").close.shift(1)).astype(int)
+    block = (down == 0).cumsum()
+    run = down.groupby(block).cumsum()
+    flag = (run >= DOWN_RUN_MAX).astype(float)
+    span = DOWN_RUN_WIN - DOWN_RUN_MAX + 1
+    streak = flag.groupby(b.permno).transform(
+        lambda s: s.rolling(span, min_periods=1).max())
+    return bars.assign(down_streak_20d=streak.reindex(bars.index))
 
 
 def load(data_dir: Path):
@@ -182,7 +204,8 @@ def _check(force: bool = False) -> int:
 
 def gate_detail(r) -> tuple[bool, list[str]]:
     fails = []
-    vals = [r.ma20, r.ma50, r.ma60, r.ma200, r.slope20_10d, r.slope60_5d, r.adx14, r.close]
+    vals = [r.ma20, r.ma50, r.ma60, r.ma200, r.slope20_10d, r.slope60_5d, r.adx14, r.close,
+            r.down_streak_20d]
     if any(pd.isna(v) for v in vals):
         return False, ["指标缺失"]
     for name, fn in GATE_NAMES:
@@ -193,6 +216,8 @@ def gate_detail(r) -> tuple[bool, list[str]]:
 
 def compute_signal(bars, etf, mem, day: pd.Timestamp) -> dict:
     """当期信号：牛熊、板块排名、候选池、最终标的。"""
+    # 连跌计数要覆盖到来电当天的实时 bar，所以放在这里算而不是 load() 里
+    bars = _with_derived(bars)
     snap = bars[bars.date == day]
     e = etf[etf.date == day].copy()
     m = mem[mem.date == day]

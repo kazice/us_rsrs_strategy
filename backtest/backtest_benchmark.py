@@ -43,10 +43,23 @@ REFILL_DAY = 15
 BEAR_TOPN = 3
 BEAR_RATIO = 0.5      # 过去 21 日中跌破 MA200 的比例阈值
 
+# 买入前不能出现「完整的一段连续下跌」：窗口内存在 DOWN_RUN_MAX 连跌就不买。
+#
+# 挡的是「一根大阳线把均线弄乱」的形态：财报跳空把 MA20 顶上去、MA60/MA200 滞后，
+# 六条趋势闸全部满足，但股价其实已经在回吐（ABNB 2025-02 就是这样被买进去的）。
+# 这种票没有真正的多头趋势，只是均线被单日跳动拉变形了。
+#
+# 窗口取 20 天而不是 10 天：6 连跌最后一天滑出 10 日窗口只要 6 个交易日，
+# 而「空仓逐日补选」天天重试，第二天连跌数降到 5 就会把同一只票又买回来。
+# 20 天窗口能让整段 6 连跌在窗口内停留足够久，真正把它挡在门外。
+DOWN_RUN_WIN = 20
+DOWN_RUN_MAX = 6
+
 DEFAULT_START = "2021-12-31"   # 策略定义的回测起点
 
 PARAM_KEYS = ["ADX_MIN", "MCAP_MIN", "TURN_CAP", "TOPN_SECTOR", "TOPN_STOCK",
-              "STOP_LOSS", "REFILL_DAY", "BEAR_TOPN", "BEAR_RATIO", "DEFAULT_START"]
+              "STOP_LOSS", "REFILL_DAY", "BEAR_TOPN", "BEAR_RATIO",
+              "DOWN_RUN_WIN", "DOWN_RUN_MAX", "DEFAULT_START"]
 
 
 def run_dir(tag: str) -> Path:
@@ -101,7 +114,8 @@ def month_ends(cal: pd.DatetimeIndex) -> pd.DatetimeIndex:
 
 
 def trend_ok(r) -> bool:
-    v = (r.ma20, r.ma50, r.ma60, r.ma200, r.slope20_10d, r.slope60_5d, r.adx14, r.close)
+    v = (r.ma20, r.ma50, r.ma60, r.ma200, r.slope20_10d, r.slope60_5d, r.adx14, r.close,
+         r.down_streak_20d)
     if any(pd.isna(x) for x in v):
         return False
     return bool(
@@ -111,12 +125,39 @@ def trend_ok(r) -> bool:
         and r.close > r.ma50
         and r.ma50 > r.ma200
         and r.adx14 > ADX_MIN
+        and r.down_streak_20d == 0
     )
+
+
+def _with_derived(bars: pd.DataFrame) -> pd.DataFrame:
+    """算一列跨日指标 down_streak_20d。
+
+    含义：过去 DOWN_RUN_WIN 个交易日里，是否出现过**完整的** DOWN_RUN_MAX 连跌
+    （1=有，0=没有）。连续下跌指当日收盘低于前一日。
+
+    注意不能写成「当前连跌天数的 rolling.max()」——那样会把起于窗口之外、
+    早已反弹的一段旧连跌也算进来（NFLX 2023-12 就是这样被误伤的）。
+    这里要求整段连跌都落在窗口内：6 连跌结束于第 q 天，则 q 必须落在
+    窗口后段 [p-WIN+K, p]，等价于对标记做 WIN-K+1 的滚动最大值。
+    """
+    b = bars.sort_values(["permno", "date"]).copy()
+    grp = b.groupby("permno")
+
+    down = (b.close < grp.close.shift(1)).astype(int)
+    block = (down == 0).cumsum()                    # 每段连续下跌一个编号
+    run = down.groupby(block).cumsum()              # 截至当日的连跌天数
+    flag = (run >= DOWN_RUN_MAX).astype(float)      # 这一天正好结束一段 ≥K 连跌
+    span = DOWN_RUN_WIN - DOWN_RUN_MAX + 1
+    streak = flag.groupby(b.permno).transform(
+        lambda s: s.rolling(span, min_periods=1).max())
+
+    return bars.assign(down_streak_20d=streak.reindex(bars.index))
 
 
 class Engine:
     def __init__(self, data_dir=DEFAULT_DATA):
         self.bars, self.etf, self.mem = load_data(data_dir)
+        self.bars = _with_derived(self.bars)
         self.snaps = {d: g for d, g in self.bars.groupby("date")}
         self.etf_by_date = {d: g for d, g in self.etf.groupby("date")}
         self.mem_by_date = {d: g for d, g in self.mem.groupby("date")}
