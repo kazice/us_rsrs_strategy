@@ -257,6 +257,13 @@ def compute_signal(bars, etf, mem, day: pd.Timestamp) -> dict:
     snap = bars[bars.date == day]
     e = etf[etf.date == day].copy()
     m = mem[mem.date == day]
+    if m.empty:
+        # 成分股表是按「已收盘的交易日」重建的，当天还没有那一行。
+        # 不兜底就会算出 0 只候选 → 假空仓，而且补选窗口天天都补不出来。
+        last = mem.date.max()
+        m = mem[mem.date == last]
+        print(f"::warning::成分股表没有 {day.date()}，退回 {last.date()} 的名单"
+              f"（{len(m)} 只），本期结果请以数据回补后为准")
 
     spy_row = e[e.etf_symbol == BENCH]
     bear_ratio = float(spy_row.bear_ratio21.iloc[0]) if len(spy_row) else float("nan")
