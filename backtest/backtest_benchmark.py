@@ -55,11 +55,34 @@ BEAR_RATIO = 0.5      # 过去 21 日中跌破 MA200 的比例阈值
 DOWN_RUN_WIN = 20
 DOWN_RUN_MAX = 6
 
+# 末端相位保护：板块自己已经加速到位、个股又大幅偏离 MA60 时不买。
+# 两个条件必须同时成立——单看板块斜率会误杀 SNDK/MRNA 那种「板块温和、个股强势」的票，
+# 单看个股乖离会误杀所有大牛股（乖离 >25% 那组平均 +18.25%）。
+# 典型命中的是 OXY 2026-03-31：XLE 60 日斜率 +0.504 %/天（全样本最陡）、
+# 个股离 MA60 +29.3%，板块和个股同处加速末端，买入即见顶。
+SECTOR_SLOPE60_MAX = 0.40      # 板块 ETF 最近 60 日斜率上限，%/天
+STOCK_BIAS60_MAX = 0.20        # 个股收盘相对 MA60 的乖离上限
+
 DEFAULT_START = "2021-12-31"   # 策略定义的回测起点
 
 PARAM_KEYS = ["ADX_MIN", "MCAP_MIN", "TURN_CAP", "TOPN_SECTOR", "TOPN_STOCK",
               "STOP_LOSS", "REFILL_DAY", "BEAR_TOPN", "BEAR_RATIO",
-              "DOWN_RUN_WIN", "DOWN_RUN_MAX", "DEFAULT_START"]
+              "DOWN_RUN_WIN", "DOWN_RUN_MAX",
+              "SECTOR_SLOPE60_MAX", "STOCK_BIAS60_MAX", "DEFAULT_START"]
+
+
+def _rolling_slope_pct(close: pd.Series, n: int) -> pd.Series:
+    """最近 n 日收盘的线性回归斜率，折算成 %/天（与临时脚本的口径一致）。"""
+    y = close.astype(float).reset_index(drop=True)
+    idx = pd.Series(np.arange(len(y)), dtype=float)
+    sy = y.rolling(n).sum()
+    sz = (y * idx).rolling(n).sum()
+    start = idx.shift(n - 1)
+    sxy = sz - start * sy                      # Σ (k - 窗口起点) * y[k]
+    sx = n * (n - 1) / 2
+    sxx = (n - 1) * n * (2 * n - 1) / 6
+    slope = (n * sxy - sx * sy) / (n * sxx - sx ** 2)
+    return slope / (sy / n) * 100
 
 
 def run_dir(tag: str) -> Path:
@@ -113,12 +136,12 @@ def month_ends(cal: pd.DatetimeIndex) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(s.groupby([cal.year, cal.month]).max().values)
 
 
-def trend_ok(r) -> bool:
+def trend_ok(r, sector_slope60: float = float("nan")) -> bool:
     v = (r.ma20, r.ma50, r.ma60, r.ma200, r.slope20_10d, r.slope60_5d, r.adx14, r.close,
          r.down_streak_20d)
     if any(pd.isna(x) for x in v):
         return False
-    return bool(
+    if not (
         r.ma20 > r.ma60
         and r.slope20_10d > 0
         and r.slope60_5d > 0
@@ -126,7 +149,13 @@ def trend_ok(r) -> bool:
         and r.ma50 > r.ma200
         and r.adx14 > ADX_MIN
         and r.down_streak_20d == 0
-    )
+    ):
+        return False
+    # 末端相位：板块在加速 + 个股离 MA60 太远，两个同时成立才否掉
+    if pd.notna(sector_slope60):
+        if sector_slope60 > SECTOR_SLOPE60_MAX and (r.close / r.ma60 - 1) > STOCK_BIAS60_MAX:
+            return False
+    return True
 
 
 def _with_derived(bars: pd.DataFrame) -> pd.DataFrame:
@@ -162,6 +191,13 @@ class Engine:
         self.etf_by_date = {d: g for d, g in self.etf.groupby("date")}
         self.mem_by_date = {d: g for d, g in self.mem.groupby("date")}
         self.sym = self.bars.drop_duplicates("permno").set_index("permno").symbol.to_dict()
+        # 每个板块 ETF 在每天 60 日斜率（%/天），给末端相位判断用
+        self.sec_slope60 = {}
+        for sym, g in self.etf.groupby("etf_symbol"):
+            g = g.sort_values("date")
+            s = _rolling_slope_pct(g.close, 60)
+            self.sec_slope60.update(
+                {(d, sym): float(v) for d, v in zip(g.date, s) if pd.notna(v)})
 
     def bear(self, dt) -> bool:
         e = self.etf_by_date.get(dt)
@@ -202,7 +238,8 @@ class Engine:
                 if p == exclude:
                     continue
                 row = snap[snap.permno == p]
-                if not len(row) or not trend_ok(row.iloc[0]):
+                if not len(row) or not trend_ok(row.iloc[0],
+                                                self.sec_slope60.get((dt, sec), float("nan"))):
                     continue
                 return sec, p, float(row.iloc[0].close)
         return None
@@ -259,8 +296,11 @@ def run(cfg: Cfg, dump: bool = False):
             for sec, pl in cands:
                 for p in pl:
                     r = snap[snap.permno == p].iloc[0]
-                    cand_rows.append(dict(date=dt, sector=sec, permno=p, symbol=eng.sym.get(p, ""),
-                                          turn_score=r.turn_score, adx=r.adx14, ok=trend_ok(r)))
+                    cand_rows.append(dict(
+                        date=dt, sector=sec, permno=p, symbol=eng.sym.get(p, ""),
+                        turn_score=r.turn_score, adx=r.adx14,
+                        sector_slope60=eng.sec_slope60.get((dt, sec)),
+                        ok=trend_ok(r, eng.sec_slope60.get((dt, sec), float("nan")))))
 
         # ---------- 调仓日决策
         target = None

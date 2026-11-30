@@ -23,6 +23,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,6 +67,10 @@ CATCHUP_MAX_DAYS = 10       # 月末调仓漏跑后，最多回看多少天补�
 DOWN_RUN_WIN = 20
 DOWN_RUN_MAX = 6
 
+# 末端相位：板块自身加速到位 + 个股大幅偏离 MA60，两个都成立就不买（与回测一致）
+SECTOR_SLOPE60_MAX = 0.40      # 板块 ETF 最近 60 日斜率上限，%/天
+STOCK_BIAS60_MAX = 0.20        # 个股收盘相对 MA60 的乖离上限
+
 GATE_NAMES = [
     ("MA20>MA60", lambda r: r.ma20 > r.ma60),
     ("MA20 10日斜率>0", lambda r: r.slope20_10d > 0),
@@ -75,6 +80,32 @@ GATE_NAMES = [
     ("ADX>10", lambda r: r.adx14 > ADX_MIN),
     (f"近{DOWN_RUN_WIN}日无{DOWN_RUN_MAX}连跌", lambda r: r.down_streak_20d == 0),
 ]
+
+
+def _rolling_slope_pct(close: pd.Series, n: int) -> pd.Series:
+    """最近 n 日收盘的线性回归斜率，折算成 %/天（与回测同一套公式）。"""
+    y = close.astype(float).reset_index(drop=True)
+    idx = pd.Series(np.arange(len(y)), dtype=float)
+    sy = y.rolling(n).sum()
+    sz = (y * idx).rolling(n).sum()
+    sxy = sz - idx.shift(n - 1) * sy
+    sx = n * (n - 1) / 2
+    sxx = (n - 1) * n * (2 * n - 1) / 6
+    return ((n * sxy - sx * sy) / (n * sxx - sx ** 2)) / (sy / n) * 100
+
+
+def _sector_slope60(etf: pd.DataFrame, day) -> dict[str, float]:
+    """每个板块 ETF 在 day 当天的 60 日斜率（%/天）。"""
+    out: dict[str, float] = {}
+    src = etf[etf.etf_symbol.isin(SECTOR_ETFS)]
+    for sym, g in src.groupby("etf_symbol"):
+        g = g[g.date <= day].sort_values("date")
+        if len(g) < 60:
+            continue
+        v = _rolling_slope_pct(g.close, 60).iloc[-1]
+        if pd.notna(v):
+            out[str(sym)] = float(v)
+    return out
 
 
 def _with_derived(bars: pd.DataFrame) -> pd.DataFrame:
@@ -202,7 +233,7 @@ def _check(force: bool = False) -> int:
     return 0
 
 
-def gate_detail(r) -> tuple[bool, list[str]]:
+def gate_detail(r, sector_slope60: float = float("nan")) -> tuple[bool, list[str]]:
     fails = []
     vals = [r.ma20, r.ma50, r.ma60, r.ma200, r.slope20_10d, r.slope60_5d, r.adx14, r.close,
             r.down_streak_20d]
@@ -211,6 +242,11 @@ def gate_detail(r) -> tuple[bool, list[str]]:
     for name, fn in GATE_NAMES:
         if not fn(r):
             fails.append(name)
+    # 末端相位：板块在加速 + 个股离 MA60 太远，两个同时成立才否掉
+    if pd.notna(sector_slope60):
+        if sector_slope60 > SECTOR_SLOPE60_MAX and (r.close / r.ma60 - 1) > STOCK_BIAS60_MAX:
+            fails.append(f"板块加速+乖离过大（{sector_slope60:+.2f}%/天, "
+                         f"{(r.close / r.ma60 - 1) * 100:+.0f}%）")
     return len(fails) == 0, fails
 
 
@@ -263,14 +299,16 @@ def compute_signal(bars, etf, mem, day: pd.Timestamp) -> dict:
         else:
             out["action"] = "空仓（熊市且 ETF 交集为空）"
     else:
+        sec_slope = _sector_slope60(etf, day)
         for sec_sym in sec.head(TOPN_SECTOR).etf_symbol:
             codes = m.loc[m.sector_etf == sec_sym, "permno"].unique()
             c = snap[snap.permno.isin(codes)]
             c = c[c.turn20.notna() & (c.turn20 <= TURN_CAP) & c.turn120.notna() & (c.turn120 > 0)]
             c = c[c.turn_score.notna() & c.mcap.notna() & (c.mcap > MCAP_MIN)]
             c = c.sort_values("turn_score", ascending=False).head(TOPN_STOCK)
+            sl60 = sec_slope.get(str(sec_sym), float("nan"))
             for _, r in c.iterrows():
-                ok, fails = gate_detail(r)
+                ok, fails = gate_detail(r, sl60)
                 out["candidates"].append({
                     "sector": str(sec_sym),
                     "symbol": str(r.symbol),
