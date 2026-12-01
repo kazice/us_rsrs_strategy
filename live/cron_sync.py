@@ -55,10 +55,18 @@ CHECK_CRON = "15 12 * * *"          # 每日自检（UTC），Worker 里按此�
 # （一旦规范化，apply_crons 的字符串比对永远不相等，自检天天报「已重设」）。
 # 干脆放开到每天：15:00~23:55Z 每 5 分钟叫一次，周末的唤醒 Worker 自己会 skip，
 # 代价是两天多几十次空转，换来的是「不会因为写错星期而整体偏移一天」。
-WAKE_CRON = "*/5 15-23 * * *"
+WAKE_CRON = "*/5 0-1,15-23 * * *"
 FIXED_CRONS = [CHECK_CRON, WAKE_CRON]
 KV_KEY = "next_trigger"
-DATA_DELAY_MIN = 30                 # 收盘后多少分钟跑数据更新（沿用原 21:30Z = 收盘 +30）
+# 数据更新的落点：**收盘日次日 00:00Z（北京 08:00）**。
+#
+# 为什么不沿用「收盘后 30 分钟」：新浪的美股日线不是收盘就出。
+# 实测 11-30 收盘（21:00Z）后 41 分钟拉到的还是 11-27，到次日 14:44 才有 11-30，
+# 延迟区间 41 分钟 ~ 9.7 小时。收盘后 30 分钟跑 data 只是在拉前一日的数据，
+# 等于白跑（signal 本来就该用前一交易日，不受影响）。
+#
+# 次日 00:00Z = 北京 08:00，此时常规日已过 3 小时、早收日已过 6 小时，实测足够。
+DATA_AT_UTC_HOUR = 0
 MIGRATED_AT = dt.datetime(2026, 11, 18, 5, 0, tzinfo=dt.timezone.utc)  # 新机制上线，此前不查
 UTC = dt.timezone.utc
 CF = "https://api.cloudflare.com/client/v4"
@@ -86,8 +94,11 @@ def day_triggers(d: dt.date) -> list[tuple[str, dt.datetime]]:
     if occ.trigger_utc is not None:
         out.append(("signal", occ.trigger_utc))
     if occ.close_et is not None:
+        # data 放在「收盘日次日 00:00Z」（北京 08:00），等新浪把当日日线刷出来
         close = dt.datetime.combine(d, occ.close_et, tzinfo=calendar.ET).astimezone(UTC)
-        out.append(("data", close + dt.timedelta(minutes=DATA_DELAY_MIN)))
+        nxt = close + dt.timedelta(days=1)
+        data_at = nxt.replace(hour=DATA_AT_UTC_HOUR, minute=0, second=0, microsecond=0)
+        out.append(("data", data_at))
     return out
 
 
