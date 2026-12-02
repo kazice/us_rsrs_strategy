@@ -40,6 +40,7 @@ ROOT = Path(__file__).resolve().parents[1]
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import market_calendar as mcal  # noqa: E402
 import quote  # noqa: E402
 
 DATA = ROOT / "upload"
@@ -220,13 +221,31 @@ def build_board() -> str:
 
     quotes = quote.fetch_full(SECTOR_ETFS + [BENCH], timeout=20)
 
-    # 会话校验：报价值得比历史数据新，才拼成新 bar
+    # 会话校验：报价必须比历史数据新，**并且该交易日已经开盘**，才拼成新 bar。
+    #
+    # 只看 session_day 是不够的：新浪的 ts 是它自己的服务器时间（北京时间），
+    # 不是这笔报价的成交时间。北京 12-02 20:13（美东 12-02 07:13）还没开盘，
+    # 报价仍是 12-01 的收盘快照，但 ts 已经是 12-02 —— 直接拼就会凭空多出一根
+    # 「12-02」的假 K 线，而且是把昨天的收盘价当成今天的开盘价。
     sample = quotes.get(BENCH) or (next(iter(quotes.values())) if quotes else None)
     live_day = sample.session_day if sample else None
-    live_ok = bool(live_day and live_day > hist_last)
-    status = (f"实时合成 {live_day} bar" if live_ok
-              else f"报价属 {live_day}（已入库），走势仅显示历史" if live_day
-              else "报价不可用，仅显示历史")
+    now_et = now.astimezone(quote.ET)
+    session_open = bool(
+        live_day
+        and mcal.is_trading_day(live_day)          # 周末/节假日不拼
+        and now_et.date() == live_day
+        and now_et.time() >= dt.time(9, 30)        # 开盘前不拼
+    )
+    live_ok = bool(live_day and live_day > hist_last and session_open)
+    if live_ok:
+        status = f"实时合成 {live_day} bar"
+    elif live_day and live_day > hist_last:
+        status = (f"未开盘（美东 {now_et:%m-%d %H:%M}），{live_day} 还没有成交，"
+                  f"仅显示历史到 {bt_day}")
+    elif live_day:
+        status = f"报价属 {live_day}（已入库），走势仅显示历史"
+    else:
+        status = "报价不可用，仅显示历史"
 
     sector_rows = []
     for sec in SECTOR_ETFS:
