@@ -43,6 +43,14 @@ REFILL_DAY = 15
 BEAR_TOPN = 3
 BEAR_RATIO = 0.5      # 过去 21 日中跌破 MA200 的比例阈值
 
+# 移动止盈：峰值浮盈超过 TP_PROFIT 之后，固定的 -10% 止损已经离得太远（等于没有保护），
+# 改看均线——收盘跌破 MA(TP_MA) 就卖出，空仓交给「牛市空仓逐日补选」处理。
+#
+# 为什么是 30 天而不是 20 天：MA20 太贴近价格，趋势中的正常回调就会被打掉
+# （复测时样本内 -12pp）；MA40 以上又几乎不触发。25~30 之间结果一致，取 30 更保守。
+TP_PROFIT = 0.10
+TP_MA = 30
+
 # 买入前不能出现「完整的一段连续下跌」：窗口内存在 DOWN_RUN_MAX 连跌就不买。
 #
 # 挡的是「一根大阳线把均线弄乱」的形态：财报跳空把 MA20 顶上去、MA60/MA200 滞后，
@@ -68,7 +76,8 @@ DEFAULT_START = "2021-12-31"   # 策略定义的回测起点
 PARAM_KEYS = ["ADX_MIN", "MCAP_MIN", "TURN_CAP", "TOPN_SECTOR", "TOPN_STOCK",
               "STOP_LOSS", "REFILL_DAY", "BEAR_TOPN", "BEAR_RATIO",
               "DOWN_RUN_WIN", "DOWN_RUN_MAX",
-              "SECTOR_SLOPE60_MAX", "STOCK_BIAS60_MAX", "DEFAULT_START"]
+              "SECTOR_SLOPE60_MAX", "STOCK_BIAS60_MAX",
+              "TP_PROFIT", "TP_MA", "DEFAULT_START"]
 
 
 def _rolling_slope_pct(close: pd.Series, n: int) -> pd.Series:
@@ -187,6 +196,12 @@ class Engine:
     def __init__(self, data_dir=DEFAULT_DATA):
         self.bars, self.etf, self.mem = load_data(data_dir)
         self.bars = _with_derived(self.bars)
+        if f"ma{TP_MA}" not in self.bars.columns:
+            # 表里只有 ma20/50/60/200，移动止盈要的周期现算一列
+            g = self.bars.sort_values(["permno", "date"]).groupby("permno").close
+            self.bars = self.bars.assign(
+                **{f"ma{TP_MA}": g.transform(
+                    lambda s: s.rolling(TP_MA, min_periods=TP_MA).mean())})
         self.snaps = {d: g for d, g in self.bars.groupby("date")}
         self.etf_by_date = {d: g for d, g in self.etf.groupby("date")}
         self.mem_by_date = {d: g for d, g in self.mem.groupby("date")}
@@ -381,6 +396,30 @@ def run(cfg: Cfg, dump: bool = False):
                         else np.nan))
             if pd.isna(pr):
                 continue
+
+            # 移动止盈：峰值浮盈够厚之后，跌破均线就走（比固定的 -10% 更贴住利润）
+            if cur["kind"] == "stock":
+                prof = pr / cur["buy_px"] - 1
+                cur["peak"] = max(cur.get("peak", 0.0), prof)
+                if cur["peak"] > TP_PROFIT:
+                    snap_d = eng.snaps.get(d)
+                    row_d = (snap_d[snap_d.permno == cur["key"]]
+                             if snap_d is not None else None)
+                    col = f"ma{TP_MA}"
+                    ma_v = (float(row_d.iloc[0][col])
+                            if row_d is not None and len(row_d)
+                            and col in row_d.columns else np.nan)
+                    if pd.notna(ma_v) and pr < ma_v:
+                        capital = cur["shares"] * pr * (1 - cfg.cost)
+                        trades.append(dict(buy=cur["buy_dt"], sell=d, symbol=cur["name"],
+                                           sector=cur["sector"], buy_px=cur["buy_px"],
+                                           sell_px=pr, ret=pr / cur["buy_px"] - 1,
+                                           reason="ma_take_profit"))
+                        nav_rows.append(dict(date=d, nav=capital, hold="cash"))
+                        cur = None
+                        # 卖出后不在这里补买：空仓状态会被下面的「牛市空仓逐日补选」接住，
+                        # 而且它会等到换手率排序稳定后再买，比当天急着买更划算。
+                        continue
 
             # 个股止损
             if cur["kind"] == "stock" and pr <= cur["buy_px"] * (1 - STOP_LOSS):
