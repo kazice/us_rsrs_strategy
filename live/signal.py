@@ -63,6 +63,11 @@ STOP_LOSS = 0.10
 STOP_REPICK_DOM = 15        # 止损后是否给补选机会的截止日（自然月），与回测 REFILL_DAY 一致
 CATCHUP_MAX_DAYS = 10       # 月末调仓漏跑后，最多回看多少天补做
 
+# 移动止盈（与回测 TP_PROFIT / TP_MA 一致）：峰值浮盈够厚之后，固定的 -10% 止损
+# 已经离得太远，改看跌破 MA30 就走。卖出后不当天重选，交给补选窗口次日逐日重挑。
+TP_PROFIT = 0.10
+TP_MA = 30
+
 # 买前不能出现过完整的一段连续下跌（与回测 DOWN_RUN_WIN / DOWN_RUN_MAX 一致）
 DOWN_RUN_WIN = 20
 DOWN_RUN_MAX = 6
@@ -357,7 +362,7 @@ def _push(out: dict, extra: list[str] | None = None) -> bool:
 
 def _render_push(out: dict) -> tuple[str, str]:
     kind = {"rebalance": "调仓", "week": "周报", "stop": "止损",
-            "refill": "补选"}.get(out.get("kind", ""), "信号")
+            "take_profit": "止盈", "refill": "补选"}.get(out.get("kind", ""), "信号")
     title = f"[实盘] {out['signal_date']} {kind}：{out['action']}"
     lines = [
         f"## {out['signal_date']} {kind}",
@@ -558,6 +563,29 @@ def _decide_pick(out: dict, bull_now: bool, exclude: str = ""):
     return pick
 
 
+def _ma_level(symbol: str, data_dir: Path, n: int) -> float:
+    """取该股最近 n 个交易日的复权收盘均值（移动止盈线）。
+
+    只有峰值浮盈超过 TP_PROFIT 时才会调用，正常情况下不额外读表。
+    """
+    f = Path(data_dir) / "bars_daily.parquet"
+    if not f.exists():
+        return float("nan")
+    sym = symbol.upper()
+    try:
+        d = pd.read_parquet(f, columns=["date", "symbol", "close"],
+                            filters=[("symbol", "==", sym)])
+    except Exception:                                          # noqa: BLE001
+        try:
+            d = pd.read_parquet(f, columns=["date", "symbol", "close"])
+            d = d[d.symbol == sym]
+        except Exception:                                      # noqa: BLE001
+            return float("nan")
+    if d is None or len(d) < n:
+        return float("nan")
+    return float(d.sort_values("date").close.tail(n).mean())
+
+
 def _run_stop(pos, a, data_dir: Path, ktab, allow_pick: bool = True) -> int:
     """收盘前止损检查：只取持仓票一个实时价，不跑全池。ETF 不参与（与回测一致）。
 
@@ -582,6 +610,45 @@ def _run_stop(pos, a, data_dir: Path, ktab, allow_pick: bool = True) -> int:
     ret_s = "n/a" if ret is None else f"{ret:+.2%}"
     print(f"{pos.symbol} 现价 {q:.2f} × k{k:.4f} = 复权 {q * k:.2f}｜"
           f"建仓 {pos.entry_adj:.2f}（{pos.entry_date}）｜持有期 {ret_s}")
+
+    # 移动止盈：先记峰值浮盈；够厚之后，固定 -10% 止损换成「跌破 MA30 就走」
+    tp_ma_level = float("nan")
+    tp_hit = False
+    if ret is not None:
+        if ret > (pos.peak or 0.0):
+            pos.peak = ret
+            if not a.replay:
+                books.save_position(pos)
+        if pos.peak > TP_PROFIT:
+            tp_ma_level = _ma_level(pos.symbol, data_dir, TP_MA)
+            tp_hit = bool(pd.notna(tp_ma_level) and q * k < tp_ma_level)
+            print(f"峰值浮盈 {pos.peak:+.2%} > {TP_PROFIT:.0%}，"
+                  f"MA{TP_MA} {tp_ma_level:.2f}｜复权价{'已' if tp_hit else '未'}跌破")
+
+    if tp_hit:
+        today = _today(a)
+        if not a.replay and books.already_pushed("stop", str(today)):
+            print(f"{today} 已做过检查，跳过")
+            return 0
+        sold = pos.symbol
+        action = f"止盈卖出 {sold}（{ret_s}，跌破 MA{TP_MA} {tp_ma_level:.2f}）"
+        print(action)
+        if a.replay:
+            return 0
+        books.record_stop(pos, day=str(today), action=action, price=q, ret=ret,
+                          note=f"移动止盈（峰值 {pos.peak:+.2%}）", kind="take_profit")
+        # 与回测一致：卖出后不在当天重选，开补选窗口次日起逐日重挑
+        books.set_refill(since=str(today), until=str(next_month_end(today)),
+                         bull=True, exclude=sold, origin="stop")
+        out = {"signal_date": str(today), "kind": "take_profit", "regime": "-",
+               "spy_bear_ratio21": None, "sector_rank": [], "candidates": [],
+               "action": action,
+               "position_line": f"**已清仓**：{sold}｜持有期 {ret_s}｜卖出价 {q:.2f}"}
+        books.mark_pushed("stop", str(today), {"action": action[:60]})
+        tail = "止盈后空仓，次一交易日起按牛熊逐日补选"
+        if a.push and not _push(out, [tail]):
+            return 2
+        return 0
 
     if not hit:
         print(f"未触及 -{STOP_LOSS:.0%}，继续持有")
