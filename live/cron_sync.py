@@ -10,6 +10,10 @@ cron 表达式是静态的，而收盘时间随夏令时/早收日/休市变化�
      触发 cron_check.yml 跑 ``check``：核对 Cron 是否正确、过去 26 小时该触发的是否真触发了，
      不对就自动重设并推送 pushplus。
 
+KV 里除 next_trigger 外还存一份「定时配置指纹」。改时刻/改 cron 会让指纹变化，
+自检据此判定「配置刚改过」，那一轮只按新配置重写、不判历史漏触发——否则会拿新配置
+去核对按旧配置排出来的时刻，报出并不存在的缺失。
+
 环境变量：CF_API_TOKEN、CF_ACCOUNT_ID（Workers Scripts: Edit）；check 另需 GH_TOKEN、
 GITHUB_REPOSITORY；告警用 PUSHPLUS_TOKEN。
 """
@@ -17,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import sys
@@ -295,7 +300,24 @@ def _kv_payload(now: dt.datetime) -> dict:
         "signal": nxt["signal"].strftime("%Y-%m-%dT%H:%M:%SZ"),
         "data": nxt["data"].strftime("%Y-%m-%dT%H:%M:%SZ"),
         "updated_at": now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "sched": _sched_fingerprint(),
     }
+
+
+SCHED_VER = 1          # 改了「时刻怎么算」的语义就 +1，让指纹必定变化
+
+
+def _sched_fingerprint() -> str:
+    """当前定时配置的指纹：两条 cron + data 时刻。
+
+    自检要用它判断「配置是不是刚改过」。改过的那一轮不能拿**新**配置去回看**旧**时段——
+    旧时段是按旧配置排的，硬核对只会报出一堆本来就不存在的漏触发
+    （2026-12-02 的「02:00Z 附近没有运行」就是这么来的：data 在 04:06Z 才从 00:00Z
+    改到 02:00Z，而 00:00Z 那次在 00:00:41Z 已经跑过了）。
+    """
+    raw = json.dumps({"ver": SCHED_VER, "crons": sorted(FIXED_CRONS),
+                      "data_hour": DATA_AT_UTC_HOUR}, sort_keys=True)
+    return hashlib.sha1(raw.encode()).hexdigest()[:8]
 
 
 def cmd_check(now: dt.datetime) -> int:
@@ -311,13 +333,23 @@ def cmd_check(now: dt.datetime) -> int:
         print("::endgroup::")
         problems.append(f"无法核对/重设 Cloudflare Cron：{exc}")
 
-    # KV 里的 next_trigger 必须存在且未过期，否则 Worker 会一直 skip
+    # KV 里的 next_trigger 必须存在且未过期，否则 Worker 会一直 skip；
+    # 顺便比对配置指纹：不一致说明定时配置刚改过，要按新配置重写并跳过本轮历史核对。
+    schedule_changed = False
     try:
-        why = _kv_problem(_kv_get(), now)
-        if why:
+        kv = _kv_get()
+        why = _kv_problem(kv, now)
+        fp, fp_old = _sched_fingerprint(), (kv or {}).get("sched")
+        if why or fp_old != fp:
             payload = _kv_payload(now)
             _kv_put(payload)
-            healed.append(f"{why}，已补写为 signal={payload['signal']} data={payload['data']}")
+            if why:
+                healed.append(f"{why}，已补写为 signal={payload['signal']} data={payload['data']}")
+            if fp_old != fp:
+                schedule_changed = True
+                healed.append(f"定时配置已变更（{fp_old or '无指纹'} → {fp}），"
+                              f"已按新配置重写下次触发 signal={payload['signal']} "
+                              f"data={payload['data']}；本轮不判历史漏触发")
     except Exception as exc:                                    # noqa: BLE001
         problems.append(f"读取/补写 KV {KV_KEY} 失败：{exc}")
 
@@ -329,6 +361,11 @@ def cmd_check(now: dt.datetime) -> int:
         for kind, t in expected:
             hit = any(t - dt.timedelta(seconds=60) <= c <= t + dt.timedelta(minutes=15)
                       for c in created)
+            if schedule_changed:
+                # 这些时刻是按**新**配置算的，当时跑的是旧配置，不能判失败
+                print(f"info  {kind} {t:%Y-%m-%d %H:%MZ}"
+                      f"（按新配置算，{'有运行' if hit else '无运行'}，本轮不判）")
+                continue
             print(f"{'ok  ' if hit else 'MISS'} {kind} {t:%Y-%m-%d %H:%MZ}")
             if not hit:
                 problems.append(f"{kind} 触发缺失：{t:%Y-%m-%d %H:%MZ} 附近没有 workflow_dispatch 运行")
