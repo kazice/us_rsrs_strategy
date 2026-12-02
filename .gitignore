@@ -26,3 +26,11 @@ __pycache__/
 # 本地临时脚本
 _push.ps1
 _*.log
+
+# 本机专用：透明加密环境的明文写入工具 + 临时 token（不入库）
+upload/_fix_enc.py
+upload/.ghtoken
+upload/.cftoken
+
+# 本机专用工具与临时凭据（不入库）
+upload/push_to_github.py
