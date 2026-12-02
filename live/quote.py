@@ -9,16 +9,27 @@
 
 字段布局（``hq.sinajs.cn/list=gb_aapl``，38 段）
 ------------------------------------------------
-    1 现价 | 3 时间戳 | 5 开盘 | 6 最高 | 7 最低
-    10 当日累计成交量(股) | 12 总市值(美元) | 19 总股本(股)
+    1 现价 | 2 涨跌幅(%) | 3 时间戳(北京时间) | 4 涨跌额
+    5 开盘 | 6 最高 | 7 最低 | 10 当日累计成交量(股)
+    12 总市值(美元) | 19 总股本(股) | 26 昨收
+
+时间戳是**北京时间**，不是美东时间。判断「这根 bar 属于哪个交易日」必须
+先转成美东日期：北京 12-02 09:16（美东 12-01 20:16）属于 12-01，
+北京 12-03 04:30（美东 12-02 15:30）属于 12-02。直接取 ``ts[:10]`` 会
+把盘后快照错算成「新的一天」，导致 live_bar 的会话校验失效。
 
 返回的是**未复权**价，要乘 ``upload/adjust_k.csv`` 的 k 才是表里的复权口径。
 """
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import urllib.request
 from dataclasses import dataclass
+from zoneinfo import ZoneInfo
+
+CST = ZoneInfo("Asia/Shanghai")
+ET = ZoneInfo("America/New_York")
 
 log = logging.getLogger(__name__)
 
@@ -40,11 +51,29 @@ class Quote:
     volume: float = 0.0        # 当日累计成交量（股）
     mcap: float = 0.0          # 总市值（美元）
     shares: float = 0.0        # 总股本（股）
-    ts: str = ""               # 数据源时间戳 "YYYY-MM-DD HH:MM:SS"（美东）
+    ts: str = ""               # 数据源时间戳 "YYYY-MM-DD HH:MM:SS"（**北京时间**）
+    pct: float = 0.0           # 涨跌幅（%），字段 2
+    chg: float = 0.0           # 涨跌额，字段 4
+    prev: float = 0.0          # 昨收，字段 26（用来推复权系数）
+
+    @property
+    def session_day(self) -> dt.date | None:
+        """这根报价属于哪个**美东交易日**。
+
+        数据源给的是北京时间，直接切前 10 位会把「美东前一晚的盘后快照」
+        当成新的一天（北京 12-02 09:16 = 美东 12-01 20:16）。必须转时区。
+        """
+        try:
+            c = dt.datetime.strptime(self.ts, "%Y-%m-%d %H:%M:%S").replace(tzinfo=CST)
+        except (ValueError, TypeError):
+            return None
+        return c.astimezone(ET).date()
 
     @property
     def session_date(self) -> str:
-        return self.ts[:10]
+        """美东交易日字符串 YYYY-MM-DD；ts 解析失败时退回原始前缀。"""
+        d = self.session_day
+        return d.isoformat() if d else self.ts[:10]
 
     @property
     def has_range(self) -> bool:
@@ -94,6 +123,7 @@ def _parse(raw: str) -> dict[str, Quote]:
             open=_num(parts, 5), high=_num(parts, 6), low=_num(parts, 7),
             volume=_num(parts, 10), mcap=_num(parts, 12), shares=_num(parts, 19),
             ts=parts[3].strip(),
+            pct=_num(parts, 2), chg=_num(parts, 4), prev=_num(parts, 26),
         )
     return out
 
