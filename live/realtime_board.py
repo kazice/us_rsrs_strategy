@@ -2,7 +2,7 @@
 
 启动：
     python live/realtime_board.py
-    浏览器打开 http://127.0.0.1:8765
+    浏览器打开 http://127.0.0.1:8777（端口可用 RSRS_BOARD_PORT 覆盖）
 
 数据口径
 --------
@@ -25,6 +25,7 @@ from __future__ import annotations
 import datetime as dt
 import html
 import json
+import os
 import sys
 import threading
 import traceback
@@ -42,7 +43,7 @@ sys.path.insert(0, str(HERE))
 import quote  # noqa: E402
 
 DATA = ROOT / "upload"
-PORT = 8765
+PORT = int(os.environ.get("RSRS_BOARD_PORT", "8777"))
 ECHARTS_CDN = "https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"
 
 SECTOR_ETFS = ["XLK", "XLF", "XLV", "XLY", "XLP", "XLE", "XLI", "XLB", "XLU", "XLC"]
