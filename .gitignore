@@ -34,3 +34,4 @@ upload/.cftoken
 
 # 本机专用工具与临时凭据（不入库）
 upload/push_to_github.py
+live/_board_preview.html
