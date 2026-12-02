@@ -26,7 +26,9 @@ import datetime as dt
 import html
 import json
 import sys
+import threading
 import traceback
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -634,8 +636,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    print(f"看板：http://127.0.0.1:{PORT}")
-    print("Ctrl+C 退出")
+    url = f"http://127.0.0.1:{PORT}"
+    print(f"看板：{url}")
+    print("浏览器会自动打开；Ctrl+C 退出")
+
+    threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     try:
         ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
     except KeyboardInterrupt:
