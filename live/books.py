@@ -49,6 +49,7 @@ class Position:
     entry_k: float = 1.0       # 建仓日 k（未复权 × k = 复权），拆股后要用它折算
     nav: float = 1.0
     stop_retry: int = 0        # 历史字段，保留兼容；止损后重选已不再限制次数
+    peak: float = 0.0          # 持有期峰值浮盈，用于移动止盈判断（跌破均线才卖）
 
     def is_empty(self) -> bool:
         return not self.symbol
@@ -175,8 +176,9 @@ def stop_triggered(pos: Position, quote: float, k: float,
 
 
 def record_stop(pos: Position, *, day: str, action: str, price: float,
-                ret: float | None, note: str = "", retry_used: int = 0) -> Position:
-    """止损清仓：收益并入 nav、清空持仓、写一行 kind=stop 流水。"""
+                ret: float | None, note: str = "", retry_used: int = 0,
+                kind: str = "stop") -> Position:
+    """清仓（止损 / 移动止盈）：收益并入 nav、清空持仓、写一行流水。"""
     old = pos.symbol
     if old and pos.entry_adj and ret is not None:
         pos.nav *= (1.0 + ret)
@@ -188,8 +190,9 @@ def record_stop(pos: Position, *, day: str, action: str, price: float,
     pos.entry_adj = 0.0
     pos.entry_k = 1.0
     pos.stop_retry = int(retry_used)
+    pos.peak = 0.0
     append_ledger({
-        "date": day, "kind": "stop", "action": action,
+        "date": day, "kind": kind, "action": action,
         "from_symbol": old, "to_symbol": "", "sector": "",
         "price": round(float(price), 4) if price and math.isfinite(float(price)) else "",
         "ret_since_entry": "" if ret is None else round(ret, 4),
@@ -219,6 +222,7 @@ def record(pos: Position, *, day: str, kind: str, action: str, target: str,
         # k 只留着把「实时未复权报价」折成复权口径，不能再乘一次。
         pos.entry_adj = float(price)
         pos.entry_k = float(k)
+        pos.peak = 0.0
     elif not target:
         pos.symbol = ""
         pos.sector = ""
@@ -226,6 +230,7 @@ def record(pos: Position, *, day: str, kind: str, action: str, target: str,
         pos.entry_date = day
         pos.entry_adj = 0.0
         pos.entry_k = 1.0
+        pos.peak = 0.0
 
     append_ledger({
         "date": day, "kind": kind, "action": action,
