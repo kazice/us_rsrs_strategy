@@ -1,10 +1,11 @@
 {
-  "symbol": "",
+  "symbol": "SHW",
   "kind": "stock",
-  "sector": "",
-  "entry_date": "2026-11-30",
-  "entry_adj": 0.0,
-  "entry_k": 1.0,
+  "sector": "XLB",
+  "entry_date": "2026-12-01",
+  "entry_adj": 355.83,
+  "entry_k": 1.0000000418658364,
   "nav": 1.0,
-  "stop_retry": 0
+  "stop_retry": 0,
+  "peak": 0.0
 }
