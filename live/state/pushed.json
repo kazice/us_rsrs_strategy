@@ -5,5 +5,8 @@
   },
   "week": {},
   "stop": {},
-  "refill": {}
+  "refill": {
+    "date": "2026-12-01",
+    "action": "补选买入 SHW（XLB）"
+  }
 }
