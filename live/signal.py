@@ -131,12 +131,18 @@ def _with_derived(bars: pd.DataFrame) -> pd.DataFrame:
 
 
 def load(data_dir: Path):
+    # open/high/low/volume/amount 是 live_bar 合成当日 bar 时要用的：少了它们，
+    # 盘中（当天日线还没落库）那次 signal 会在 _stock_rows 里 KeyError。
+    # 这三个高频字段只在这里多读一次，内存增加约 3MB，换来的是盘中不会崩。
     bars = pd.read_parquet(data_dir / "bars_daily.parquet")[
-        ["permno", "date", "symbol", "close", "turn20", "turn120", "turn_score", "mcap",
+        ["permno", "date", "symbol", "open", "high", "low", "close",
+         "volume", "amount", "turn20", "turn120", "turn_score", "mcap",
          "ma20", "ma50", "ma60", "ma200", "slope20_10d", "slope60_5d", "adx14"]
     ]
+    # high/low/ma200/rsrs20_40_raw 同理：live_bar 算当日 RSRS 和 bear_ratio21 要用
     etf = pd.read_parquet(data_dir / "etf_daily.parquet")[
-        ["date", "etf_symbol", "close", "rsrs20_40_z", "slope120_weighted", "bear_ratio21"]
+        ["date", "etf_symbol", "close", "high", "low", "ma200", "rsrs20_40_raw",
+         "rsrs20_40_z", "slope120_weighted", "bear_ratio21"]
     ]
     mem = pd.read_parquet(data_dir / "members_daily.parquet")
     return bars, etf, mem
