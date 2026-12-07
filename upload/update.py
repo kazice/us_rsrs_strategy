@@ -402,23 +402,28 @@ def main() -> int:
             filled += 1
     print(f"  成功 {len(shares)}/{len(syms)}（其中 {filled} 只用 latest_data 反推）")
     sina_all["shares"] = sina_all.symbol.map(shares)
-    # 股本优先用 upload/shares.csv（WIND/腾讯核对过的真实总股本）。
-    # 新浪对个别票的股本是错的（KMB 报 1.85 倍、ECHO 少一位数、COR 匹配到已退市公司），
-    # 市值错多少，turn20 = amount/mcap 就错多少，turn_score 还是平方项。
-    sh_path = OUT / "shares.csv"
-    if sh_path.exists():
-        tbl = pd.read_csv(sh_path)
-        sh_map = dict(zip(tbl.permno.astype("int64"), tbl.shares.astype(float)))
-        ov = sina_all.permno.map(sh_map)
-        hit = int(ov.notna().sum())
-        if hit:
-            print(f"  按 shares.csv 校准股本 {hit} 行（表内 {len(tbl)} 只）")
-            sina_all["shares"] = np.where(ov.notna(), ov, sina_all.shares)
-
     # close 已被 k 缩放为后复权价，除以 k 还原为新浪原始价，再乘股本得真实市值
     # 去掉 .OLD 后可能出现同名（如 SKYD 有两个 permno），去重后再做映射
     kmap_s = kdf.drop_duplicates("symbol", keep="first").set_index("symbol").k
     sina_all["mcap"] = sina_all.shares * (sina_all.close / sina_all.symbol.map(kmap_s))
+
+    # 基板锚定：市值只随涨跌幅走，不再依赖任何数据源的股本字段。
+    #    mcap_t = mcap_base × (close_t / close_base)
+    # 基板（upload/mcap_base.csv）是逐只核对矫正过的 501 只市值，锚定在那一天。
+    # 这样各源股本口径不一致（KMB 1.85 倍、ECHO 少一位数）就彻底绕开了；
+    # 涨跌幅只要和新浪/腾讯对得上，市值自然对得上。
+    base_path = OUT / "mcap_base.csv"
+    if base_path.exists():
+        bt = pd.read_csv(base_path)
+        b_map = dict(zip(bt.permno.astype("int64"), bt.base_mcap.astype(float)))
+        c_map = dict(zip(bt.permno.astype("int64"), bt.base_close.astype(float)))
+        bm = sina_all.permno.map(b_map)
+        bc = sina_all.permno.map(c_map)
+        ok = bm.notna() & bc.notna() & (bc > 0)
+        if int(ok.sum()):
+            print(f"  按基板锚定市值 {int(ok.sum())} 行"
+                  f"（锚定日 {bt.base_date.iloc[0]}，表内 {len(bt)} 只）")
+            sina_all["mcap"] = np.where(ok, bm * (sina_all.close / bc), sina_all["mcap"])
 
     # 4) 拼上 latest_data 的预热段 + 计算指标
     print("合并并计算指标 ...")
