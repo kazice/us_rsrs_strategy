@@ -104,9 +104,10 @@ def fetch_daily(symbol: str, retries: int = 3) -> pd.DataFrame | None:
 SIMPLE_RATIOS = np.array([1/20, 1/15, 1/12, 1/10, 1/8, 1/6, 1/5, 1/4, 1/3, 1/2,
                           2, 3, 4, 5, 6, 8, 10, 12, 15, 20])
 
-# 真实总股本在 upload/shares.csv（WIND / 腾讯交叉核对后固化），
-# 日常运行只读它算市值，不再依赖新浪的股本字段（KMB 报 1.85 倍、ECHO 少一位数）。
-# 校验规则见 live/README：新浪与腾讯对总市值/成交额互校，偏离 2% 才调 WIND。
+# 市值以 upload/mcap_base.csv 为锚：mcap_t = 基板市值 × (close_t / close_base)。
+# 基板是逐只核对矫正过的 501 只市值，之后只随涨跌幅变化，不依赖任何数据源的股本字段
+# （KMB 新浪报 1.85 倍、ECHO 少一位数、COR 匹到已退市公司，靠股本算市值就会跟着错）。
+# 日常校验见 upload/check_sources.py：新浪 vs 腾讯只比当日涨跌幅，差 >2pp 记异常。
 
 
 def back_adjust(df: pd.DataFrame, anchor: pd.Timestamp | None = None) -> tuple[pd.DataFrame, float]:
