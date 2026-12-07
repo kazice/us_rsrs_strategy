@@ -104,12 +104,9 @@ def fetch_daily(symbol: str, retries: int = 3) -> pd.DataFrame | None:
 SIMPLE_RATIOS = np.array([1/20, 1/15, 1/12, 1/10, 1/8, 1/6, 1/5, 1/4, 1/3, 1/2,
                           2, 3, 4, 5, 6, 8, 10, 12, 15, 20])
 
-# 新浪股本与基线（CRSP）口径的容差：超过就退回基线股本
-SHARE_TOL = 1.25
-
-# 双重股权：两个代码在 Sina 的股本完全一致，说明它报的是「公司总股本」，
-# 此时 mcap 就是公司总市值（GOOG/GOOGL ≈ 3.5T），符合行情软件惯例，不做修正。
-DUAL_CLASS_PERMNO = {14542, 90319, 13963, 13964}      # GOOG / GOOGL / NWSA / NWS
+# 真实总股本在 upload/shares.csv（WIND / 腾讯交叉核对后固化），
+# 日常运行只读它算市值，不再依赖新浪的股本字段（KMB 报 1.85 倍、ECHO 少一位数）。
+# 校验规则见 live/README：新浪与腾讯对总市值/成交额互校，偏离 2% 才调 WIND。
 
 
 def back_adjust(df: pd.DataFrame, anchor: pd.Timestamp | None = None) -> tuple[pd.DataFrame, float]:
@@ -405,21 +402,23 @@ def main() -> int:
             filled += 1
     print(f"  成功 {len(shares)}/{len(syms)}（其中 {filled} 只用 latest_data 反推）")
     sina_all["shares"] = sina_all.symbol.map(shares)
-    # 股本口径：新浪对部分票报的不是 CRSP 口径（KMB 报 1.85 倍、COR 只报 0.23 倍），
-    # 市值错多少，turn20 = amount/mcap 就错多少，turn_score 是平方项会更离谱。
-    # 规则：与基线股本偏离超过 25% 就退回基线股本；双重股权代码例外——新浪给的是
-    # 公司总股本（GOOG/GOOGL 两代码股本完全相同），那正是行情软件的「公司总市值」。
-    base_sh = sina_all.permno.map(implied)
-    ratio = sina_all.shares / base_sh
-    use_base = ((ratio > SHARE_TOL) | (ratio < 1 / SHARE_TOL)) \
-        & ~sina_all.permno.isin(DUAL_CLASS_PERMNO) & base_sh.notna()
-    if int(use_base.sum()):
-        print(f"  股本口径修正 {int(use_base.sum())} 行（新浪股本偏离基线 25% 以上）")
-    sina_all["shares_used"] = np.where(use_base, base_sh, sina_all.shares)
+    # 股本优先用 upload/shares.csv（WIND/腾讯核对过的真实总股本）。
+    # 新浪对个别票的股本是错的（KMB 报 1.85 倍、ECHO 少一位数、COR 匹配到已退市公司），
+    # 市值错多少，turn20 = amount/mcap 就错多少，turn_score 还是平方项。
+    sh_path = OUT / "shares.csv"
+    if sh_path.exists():
+        tbl = pd.read_csv(sh_path)
+        sh_map = dict(zip(tbl.permno.astype("int64"), tbl.shares.astype(float)))
+        ov = sina_all.permno.map(sh_map)
+        hit = int(ov.notna().sum())
+        if hit:
+            print(f"  按 shares.csv 校准股本 {hit} 行（表内 {len(tbl)} 只）")
+            sina_all["shares"] = np.where(ov.notna(), ov, sina_all.shares)
+
     # close 已被 k 缩放为后复权价，除以 k 还原为新浪原始价，再乘股本得真实市值
     # 去掉 .OLD 后可能出现同名（如 SKYD 有两个 permno），去重后再做映射
     kmap_s = kdf.drop_duplicates("symbol", keep="first").set_index("symbol").k
-    sina_all["mcap"] = sina_all.shares_used * (sina_all.close / sina_all.symbol.map(kmap_s))
+    sina_all["mcap"] = sina_all.shares * (sina_all.close / sina_all.symbol.map(kmap_s))
 
     # 4) 拼上 latest_data 的预热段 + 计算指标
     print("合并并计算指标 ...")
