@@ -13,7 +13,6 @@ ADP,44644,crsp
 ADSK,85631,crsp
 AEE,24985,crsp
 AEP,24109,crsp
-AES,76712,crsp
 AFL,57904,crsp
 AIG,66800,crsp
 AIZ,90038,crsp
@@ -389,6 +388,7 @@ REG,79782,crsp
 REGN,76614,crsp
 RF,35044,crsp
 RJF,69649,crsp
+RKT,1000001,crsp
 RL,85072,crsp
 RMD,81736,crsp
 ROK,84381,crsp
@@ -406,6 +406,7 @@ SJM,42585,crsp
 SKYD,76226,crsp
 SLB,14277,crsp
 SMCI,91907,crsp
+SN,1000002,crsp
 SNA,60206,crsp
 SNDK,26181,crsp
 SNPS,77357,crsp
@@ -428,7 +429,6 @@ SYY,52038,crsp
 T,66093,crsp
 TDG,91152,crsp
 TDY,87445,crsp
-TECH,75694,crsp
 TEL,92157,crsp
 TER,51369,crsp
 TFC,71563,crsp
