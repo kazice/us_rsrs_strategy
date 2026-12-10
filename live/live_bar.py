@@ -11,6 +11,10 @@ d-1 的数据算，等于整体提前一天决策，选出来的票和回测完�
     close = 现价 × k      high = 盘中最高 × k      low = 盘中最低 × k
     amount = 累计成交量 × 现价 ÷ PART_TIME        （折成全天的量，见下）
 
+个股的 k 来自 ``upload/adjust_k.csv``；**ETF 不在那张表里**，必须用
+``k = ETF 历史昨收 / 新浪昨收`` 现场求，否则实时未复权价直接接在复权序列后面，
+会造出一根假暴跌 bar，RSRS 动量和 slope120 全错。
+
 PART_TIME
 ---------
 15:30 ET 还剩 30 分钟，累计成交量只走完全天的约 48%。换手率要还原成「全天」
@@ -171,9 +175,15 @@ def _etf_rows(etf, quotes, ktab, today) -> pd.DataFrame | None:
         q = quotes.get(s)
         if q is None or not q.has_range:
             continue
-        k = ktab.get(s, 1.0)
         g = etf[etf.etf_symbol == s].sort_values("date")
         if len(g) < 220:
+            continue
+        # ETF 不在 adjust_k.csv 里：用「表内昨收 / 新浪昨收」求当天复权因子。
+        # ktab 里若真有 ETF 条目则优先用显式值（给手工校准留口子）。
+        k = float(ktab.get(s, 0) or 0)
+        if k <= 0 and q.prev > 0 and float(g.close.iloc[-1]) > 0:
+            k = float(g.close.iloc[-1]) / float(q.prev)
+        if k <= 0:
             continue
         c = pd.concat([g.close.reset_index(drop=True),
                        pd.Series([q.price * k])], ignore_index=True).astype(float)
