@@ -408,24 +408,6 @@ def main() -> int:
     kmap_s = kdf.drop_duplicates("symbol", keep="first").set_index("symbol").k
     sina_all["mcap"] = sina_all.shares * (sina_all.close / sina_all.symbol.map(kmap_s))
 
-    # 基板锚定：市值只随涨跌幅走，不再依赖任何数据源的股本字段。
-    #    mcap_t = mcap_base × (close_t / close_base)
-    # 基板（upload/mcap_base.csv）是逐只核对矫正过的 501 只市值，锚定在那一天。
-    # 这样各源股本口径不一致（KMB 1.85 倍、ECHO 少一位数）就彻底绕开了；
-    # 涨跌幅只要和新浪/腾讯对得上，市值自然对得上。
-    base_path = OUT / "mcap_base.csv"
-    if base_path.exists():
-        bt = pd.read_csv(base_path)
-        b_map = dict(zip(bt.permno.astype("int64"), bt.base_mcap.astype(float)))
-        c_map = dict(zip(bt.permno.astype("int64"), bt.base_close.astype(float)))
-        bm = sina_all.permno.map(b_map)
-        bc = sina_all.permno.map(c_map)
-        ok = bm.notna() & bc.notna() & (bc > 0)
-        if int(ok.sum()):
-            print(f"  按基板锚定市值 {int(ok.sum())} 行"
-                  f"（锚定日 {bt.base_date.iloc[0]}，表内 {len(bt)} 只）")
-            sina_all["mcap"] = np.where(ok, bm * (sina_all.close / bc), sina_all["mcap"])
-
     # 4) 拼上 latest_data 的预热段 + 计算指标
     print("合并并计算指标 ...")
     cols = ["permno", "date", "symbol", "open", "high", "low", "close",
@@ -440,6 +422,24 @@ def main() -> int:
     # 若用 keep="last"，等于拿「最新 k」和「最新股本」去反推历史，会造成
     # close 偏 0.2%、mcap 偏到 +15%（p95）。
     merged = merged.drop_duplicates(["permno", "date"], keep="first").sort_values(["permno", "date"])
+
+    # 基板锚定必须在合并之后、指标重算之前对**所有行**生效。
+    # 合并前的 sina_all 锚定会被 latest_data 的 keep="first" 覆盖，
+    # 导致 2026-11-13 及更早历史退回旧 CRSP 市值（远端每次重算都会破坏）。
+    #   mcap_t = mcap_base × (close_t / close_base)
+    # 不在 mcap_base 的新成分股保留原口径，等人工补锚。
+    base_path = OUT / "mcap_base.csv"
+    if base_path.exists():
+        bt = pd.read_csv(base_path)
+        b_map = dict(zip(bt.permno.astype("int64"), bt.base_mcap.astype(float)))
+        c_map = dict(zip(bt.permno.astype("int64"), bt.base_close.astype(float)))
+        bm = merged.permno.map(b_map)
+        bc = merged.permno.map(c_map)
+        ok = bm.notna() & bc.notna() & (bc > 0)
+        if int(ok.sum()):
+            print(f"  合并后按基板锚定市值 {int(ok.sum())} 行"
+                  f"（锚定日 {bt.base_date.iloc[0]}，表内 {len(bt)} 只）")
+            merged.loc[ok, "mcap"] = bm[ok] * (merged.loc[ok, "close"] / bc[ok])
 
     out_frames = []
     for p, g in merged.groupby("permno"):

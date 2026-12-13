@@ -67,20 +67,18 @@ def main() -> int:
     print(f"锚定日 {anchor.base_date.iloc[0]}｜需要改写的行 {int(moved.sum())} / {len(out)}")
     out["mcap"] = out.exp
 
-    # 预热段缩放：取每只票在输出段第一行的新旧比例，让 rolling 窗口跨年连续
-    first = (out[out.date >= START].sort_values("date")
-             .groupby("permno").head(1).set_index("permno"))
-    scale = (first.exp / first["_old"]).to_dict()
-
+    # 预热段也直接用同一个基板公式，和 update.py 的根修复保持一致。
+    # 不能用「首个输出行的新旧比例」去缩放：那只是接缝技巧，
+    # 会让预热段 mcap 与公式口径不同，远端重算后又会漂移。
     n_ind = 0
-    for permno in sorted(set(out.permno[out.permno.isin(scale.keys())])):
+    for permno in sorted(set(out.permno[out.permno.isin(bm.keys())])):
         pm = out.permno == permno
         if not moved[pm].any():
             continue
         warm = base[base.permno == permno][["date", "open", "high", "low", "close",
                                             "amount", "mcap"]].copy()
-        if len(warm):
-            warm["mcap"] = warm.mcap * float(scale.get(permno, 1.0))
+        if len(warm) and permno in bm and permno in bc and float(bc[permno]) > 0:
+            warm["mcap"] = float(bm[permno]) * (warm.close / float(bc[permno]))
         cur = out.loc[pm, ["date", "open", "high", "low", "close", "amount", "mcap"]]
         # 必须用稳定排序：同一日期 warm 在前、cur 在后，keep="last" 才能取到锚定值。
         # sort_values 默认 quicksort 不稳定，会把顺序打乱，导致部分行用了未缩放的预热 mcap。
