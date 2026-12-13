@@ -32,6 +32,7 @@ import traceback
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 import pandas as pd
@@ -213,39 +214,65 @@ def to_kdata(dates, o, h, l, c, n=260, scale: float = 1.0):
 
 
 # --------------------------------------------------------------------------- #
-def build_board() -> str:
+def build_board(view_day: str | None = None) -> str:
     bars, etf, mem = load_hist()
     now = dt.datetime.now(UTC)
-    hist_last = pd.Timestamp(etf.date.max()).date()
-    bt_day = hist_last.strftime("%Y-%m-%d")
 
-    quotes = quote.fetch_full(SECTOR_ETFS + [BENCH], timeout=20)
+    # 历史回放：只用截止所选交易日的已入库数据，不拉实时报价、不拼当日 bar。
+    replay_day = None
+    if view_day:
+        try:
+            ts = pd.Timestamp(view_day).date()
+            if ts in set(pd.to_datetime(bars.date.unique()).date):
+                replay_day = ts
+        except Exception:                                    # noqa: BLE001
+            replay_day = None
 
-    # 会话校验：报价必须比历史数据新，**并且该交易日已经开盘**，才拼成新 bar。
-    #
-    # 只看 session_day 是不够的：新浪的 ts 是它自己的服务器时间（北京时间），
-    # 不是这笔报价的成交时间。北京 12-02 20:13（美东 12-02 07:13）还没开盘，
-    # 报价仍是 12-01 的收盘快照，但 ts 已经是 12-02 —— 直接拼就会凭空多出一根
-    # 「12-02」的假 K 线，而且是把昨天的收盘价当成今天的开盘价。
-    sample = quotes.get(BENCH) or (next(iter(quotes.values())) if quotes else None)
-    live_day = sample.session_day if sample else None
-    now_et = now.astimezone(quote.ET)
-    session_open = bool(
-        live_day
-        and mcal.is_trading_day(live_day)          # 周末/节假日不拼
-        and now_et.date() == live_day
-        and now_et.time() >= dt.time(9, 30)        # 开盘前不拼
-    )
-    live_ok = bool(live_day and live_day > hist_last and session_open)
-    if live_ok:
-        status = f"实时合成 {live_day} bar"
-    elif live_day and live_day > hist_last:
-        status = (f"未开盘（美东 {now_et:%m-%d %H:%M}），{live_day} 还没有成交，"
-                  f"仅显示历史到 {bt_day}")
-    elif live_day:
-        status = f"报价属 {live_day}（已入库），走势仅显示历史"
+    all_days = [d.strftime("%Y-%m-%d")
+                for d in sorted(pd.to_datetime(bars.date.unique()), reverse=True)]
+
+    if replay_day is not None:
+        bars = bars[bars.date <= pd.Timestamp(replay_day)].copy()
+        etf = etf[etf.date <= pd.Timestamp(replay_day)].copy()
+        mem = mem[mem.date <= pd.Timestamp(replay_day)].copy()
+        hist_last = replay_day
+        bt_day = replay_day.strftime("%Y-%m-%d")
+        quotes: dict = {}
+        live_day = None
+        now_et = now.astimezone(quote.ET)
+        session_open = False
+        live_ok = False
+        status = f"历史回放 {bt_day}（只读已入库数据）"
     else:
-        status = "报价不可用，仅显示历史"
+        hist_last = pd.Timestamp(etf.date.max()).date()
+        bt_day = hist_last.strftime("%Y-%m-%d")
+        quotes = quote.fetch_full(SECTOR_ETFS + [BENCH], timeout=20)
+
+        # 会话校验：报价必须比历史数据新，**并且该交易日已经开盘**，才拼成新 bar。
+        #
+        # 只看 session_day 是不够的：新浪的 ts 是它自己的服务器时间（北京时间），
+        # 不是这笔报价的成交时间。北京 12-02 20:13（美东 12-02 07:13）还没开盘，
+        # 报价仍是 12-01 的收盘快照，但 ts 已经是 12-02 —— 直接拼就会凭空多出一根
+        # 「12-02」的假 K 线，而且是把昨天的收盘价当成今天的开盘价。
+        sample = quotes.get(BENCH) or (next(iter(quotes.values())) if quotes else None)
+        live_day = sample.session_day if sample else None
+        now_et = now.astimezone(quote.ET)
+        session_open = bool(
+            live_day
+            and mcal.is_trading_day(live_day)          # 周末/节假日不拼
+            and now_et.date() == live_day
+            and now_et.time() >= dt.time(9, 30)        # 开盘前不拼
+        )
+        live_ok = bool(live_day and live_day > hist_last and session_open)
+        if live_ok:
+            status = f"实时合成 {live_day} bar"
+        elif live_day and live_day > hist_last:
+            status = (f"未开盘（美东 {now_et:%m-%d %H:%M}），{live_day} 还没有成交，"
+                      f"仅显示历史到 {bt_day}")
+        elif live_day:
+            status = f"报价属 {live_day}（已入库），走势仅显示历史"
+        else:
+            status = "报价不可用，仅显示历史"
 
     sector_rows = []
     for sec in SECTOR_ETFS:
@@ -281,6 +308,8 @@ def build_board() -> str:
         pct = q.pct if (q is not None and live_ok) else float("nan")
         if q is not None and not live_ok:
             pct = q.pct          # 盘后快照也显示，但标注来源
+        if replay_day is not None and len(cl) >= 2:
+            pct = float(cl[-1] / cl[-2] - 1)   # 历史回放：当日涨跌按已入库收盘算
 
         # 显示缩放：把后复权价换回真实价。
         # 拼了新 bar 时历史止于「昨日」，基准是昨收；未拼时历史最后一天就是「今日」，基准是现价。
@@ -361,6 +390,8 @@ def build_board() -> str:
                     cur = q.price * kk
                     live = True
                 pct = q.pct
+            if replay_day is not None and len(cl) >= 2:
+                pct = float(cl[-1] / cl[-2] - 1)
 
             cl2 = cc
             # 均线一律走 ma_hist（优先表里的 maN 列），只有今日这一点重算，
@@ -424,10 +455,12 @@ def build_board() -> str:
             ))
         by_sector[sec] = rows
 
-    return render(top, by_sector, bt_day, live_day, status, now)
+    return render(top, by_sector, bt_day, live_day, status, now,
+                  all_days=all_days, replay_day=replay_day)
 
 
-def render(top, by_sector, bt_day, live_day, status, now):
+def render(top, by_sector, bt_day, live_day, status, now,
+           all_days: list[str] | None = None, replay_day=None):
     cst = now.astimezone(CST)
     cells, charts = [], []
 
@@ -470,6 +503,14 @@ def render(top, by_sector, bt_day, live_day, status, now):
 
     charts_js = ",\n".join(charts)
 
+    all_days = all_days or []
+    cur = replay_day.strftime("%Y-%m-%d") if replay_day else ""
+    sel = ['<option value="">实时</option>']
+    sel.extend(f'<option value="{d}"{" selected" if d == cur else ""}>{d}</option>'
+               for d in all_days)
+    day_picker = ('<select id="daySel" onchange="if(this.value)location.href=\'?date=\'+this.value;'
+                  'else location.href=\'/\'">' + "".join(sel) + '</select>')
+
     return f"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <title>实时看板</title>
 <style>
@@ -486,6 +527,8 @@ font-family:-apple-system,"Microsoft YaHei",sans-serif;font-size:12px}}
 button{{background:#238636;color:#fff;border:0;border-radius:6px;
 padding:6px 16px;font-size:13px;cursor:pointer;font-weight:600}}
 button:hover{{background:#2ea043}}
+select{{background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;
+padding:5px 8px;font-size:12px;max-width:170px}}
 .grid{{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}}
 .cell{{background:#161b22;border:1px solid #21262d;border-radius:7px;padding:6px 8px;
 display:flex;flex-direction:column;min-height:212px}}
@@ -505,6 +548,7 @@ display:flex;flex-direction:column;min-height:212px}}
 <div class="bar">
   <h1>实时看板</h1>
   <button onclick="location.reload()">刷新</button>
+  {day_picker}
   <span class="st {'live' if live_day else ''}">{html.escape(status)}</span>
   <span class="lg"><i style="background:#f0883e"></i>MA20
     <i style="background:#a371f7"></i>MA60
@@ -639,7 +683,9 @@ window.addEventListener('resize', function () {{
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
-            self._send(200, build_board().encode("utf-8"))
+            q = parse_qs(urlparse(self.path).query)
+            day = q.get("date", [None])[0]
+            self._send(200, build_board(day).encode("utf-8"))
         except Exception:
             self._send(500, f"<pre>{html.escape(traceback.format_exc())}</pre>".encode("utf-8"))
 
