@@ -74,6 +74,10 @@ KV_KEY = "next_trigger"
 # 所以把时刻推到 02:00Z（北京 10:00，常规日距收盘 5 小时、早收日 8 小时）。
 DATA_AT_UTC_HOUR = 2
 MIGRATED_AT = dt.datetime(2026, 11, 18, 5, 0, tzinfo=dt.timezone.utc)  # 新机制上线，此前不查
+# dispatch token 过期修复点：此前 Worker 的 GitHub PAT 失效，导致 12-16 20:30Z signal
+# 与 12-17 02:00Z data 没有 dispatch。token 已在 12-17 15:20Z 更新并验证，
+# 这些历史缺口无法事后补回，自检不再追溯；此后的触发仍严格检查。
+RECOVERY_AT = dt.datetime(2026, 12, 17, 15, 25, tzinfo=dt.timezone.utc)
 UTC = dt.timezone.utc
 CF = "https://api.cloudflare.com/client/v4"
 
@@ -353,8 +357,10 @@ def cmd_check(now: dt.datetime) -> int:
     except Exception as exc:                                    # noqa: BLE001
         problems.append(f"读取/补写 KV {KV_KEY} 失败：{exc}")
 
-    start = max(now - dt.timedelta(hours=26), MIGRATED_AT)
+    start = max(now - dt.timedelta(hours=26), MIGRATED_AT, RECOVERY_AT)
     end = now - dt.timedelta(minutes=15)
+    if RECOVERY_AT > now - dt.timedelta(hours=26):
+        print(f"info  跳过 dispatch token 恢复前的缺口：只核对 {RECOVERY_AT:%Y-%m-%d %H:%MZ} 之后的触发")
     try:
         expected = past_triggers(start, end)
         created = _dispatch_runs(start)
