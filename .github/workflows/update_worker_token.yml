@@ -19,18 +19,26 @@ jobs:
           NEW_GH_PAT: ${{ secrets.NEW_GH_PAT }}
         run: |
           python3 - <<'PY'
-          import json, os, urllib.request
+          import json, os, urllib.request, urllib.error
           acct = os.environ["CF_ACCOUNT_ID"]
           token = os.environ["CF_API_TOKEN"]
           new_pat = os.environ["NEW_GH_PAT"]
           url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/workers/scripts/paper-trade-trigger/secrets"
-          payload = json.dumps({"name": "GH_DISPATCH_TOKEN", "text": new_pat}).encode()
+          payload = json.dumps({
+              "name": "GH_DISPATCH_TOKEN",
+              "text": new_pat,
+              "type": "secret_text",
+          }).encode()
           req = urllib.request.Request(url, data=payload, method="PUT", headers={
               "Authorization": f"Bearer {token}",
               "Content-Type": "application/json",
           })
-          with urllib.request.urlopen(req, timeout=30) as r:
-              result = json.load(r)
+          try:
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  result = json.load(r)
+          except urllib.error.HTTPError as e:
+              body = e.read().decode(errors="replace")
+              raise SystemExit(f"Cloudflare HTTP {e.code}: {body[:1000]}")
           if not result.get("success"):
               raise SystemExit(f"Cloudflare update failed: {result}")
           print("updated GH_DISPATCH_TOKEN")
