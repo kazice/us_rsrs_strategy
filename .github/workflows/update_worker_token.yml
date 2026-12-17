@@ -1,0 +1,56 @@
+name: update-worker-token
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    name: 更新 Worker GitHub Token
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 更新 Cloudflare Worker secret
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          NEW_GH_PAT: ${{ secrets.NEW_GH_PAT }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          acct = os.environ["CF_ACCOUNT_ID"]
+          token = os.environ["CF_API_TOKEN"]
+          new_pat = os.environ["NEW_GH_PAT"]
+          url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/workers/scripts/paper-trade-trigger/secrets"
+          payload = json.dumps({"name": "GH_DISPATCH_TOKEN", "text": new_pat}).encode()
+          req = urllib.request.Request(url, data=payload, method="PUT", headers={
+              "Authorization": f"Bearer {token}",
+              "Content-Type": "application/json",
+          })
+          with urllib.request.urlopen(req, timeout=30) as r:
+              result = json.load(r)
+          if not result.get("success"):
+              raise SystemExit(f"Cloudflare update failed: {result}")
+          print("updated GH_DISPATCH_TOKEN")
+          PY
+
+      - name: 校验 secret 已存在
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          acct = os.environ["CF_ACCOUNT_ID"]
+          token = os.environ["CF_API_TOKEN"]
+          url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/workers/scripts/paper-trade-trigger/secrets"
+          req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+          with urllib.request.urlopen(req, timeout=30) as r:
+              result = json.load(r)
+          names = [x.get("name") for x in result.get("result", [])]
+          if "GH_DISPATCH_TOKEN" not in names:
+              raise SystemExit(f"missing GH_DISPATCH_TOKEN: {names}")
+          print("verified GH_DISPATCH_TOKEN exists")
+          PY
