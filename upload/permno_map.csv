@@ -39,7 +39,6 @@ APH,84769,crsp
 APO,12591,crsp
 APP,20894,crsp
 APTV,13103,crsp
-ARE,84767,crsp
 ARES,14617,crsp
 ATO,32986,crsp
 AVGO,93002,crsp
@@ -281,6 +280,7 @@ LIN,18143,crsp
 LITE,965899,crsp
 LLY,50876,crsp
 LMT,21178,crsp
+LNG,1000003,crsp
 LNT,58819,crsp
 LOW,61399,crsp
 LRCX,48486,crsp
@@ -307,7 +307,6 @@ MLM,80204,crsp
 MMM,22592,crsp
 MNST,88031,crsp
 MO,13901,crsp
-MOS,90386,crsp
 MPC,12872,crsp
 MPWR,90455,crsp
 MRK,22752,crsp
@@ -391,6 +390,7 @@ RJF,69649,crsp
 RKT,1000001,crsp
 RL,85072,crsp
 RMD,81736,crsp
+ROIV,1000004,crsp
 ROK,84381,crsp
 ROL,36003,crsp
 ROP,77338,crsp
