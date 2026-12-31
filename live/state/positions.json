@@ -1,11 +1,11 @@
 {
-  "symbol": "SHW",
-  "kind": "stock",
-  "sector": "XLB",
-  "entry_date": "2026-12-01",
-  "entry_adj": 355.83,
-  "entry_k": 1.0000000418658364,
-  "nav": 1.0,
+  "symbol": "XLE",
+  "kind": "etf",
+  "sector": "XLE",
+  "entry_date": "2026-12-31",
+  "entry_adj": 82.32838592840122,
+  "entry_k": 1.0,
+  "nav": 0.9338448526307473,
   "stop_retry": 0,
-  "peak": 0.0211899368034989
+  "peak": 0.0
 }
